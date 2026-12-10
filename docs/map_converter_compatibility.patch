@@ -1,0 +1,13 @@
+--- Jetson original/my_octomap.cpp
++++ VM isolated copy/my_octomap.cpp
+@@ -39,9 +39,8 @@
+ 
+ #include <pcl/io/pcd_io.h>
+ #include <pcl/point_types.h>
+-#include <sensor_msgs/PointCloud2.h>
++#include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <pcl_ros/transforms.hpp>
+-#include <pcl_ros/point_cloud.hpp>
+ #include <pcl/common/common.h>
+ #include <pcl_conversions/pcl_conversions.h>
+ #include <pcl/io/vtk_io.h>

@@ -1,0 +1,173 @@
+"""软件渲染的地图/XYZ 点云视口；渲染不依赖 Jetson GPU 或虚拟机 OpenGL。"""
+import math
+import time
+import numpy as np
+from PyQt5.QtCore import Qt,QPointF,pyqtSignal,QRectF
+from PyQt5.QtGui import QColor,QPen,QPainter,QImage,QTransform,QPolygonF,QFont
+from PyQt5.QtWidgets import QWidget
+from .backend.factory_console_model import pixel_to_world
+
+
+class MapCanvas(QWidget):
+    pointPicked=pyqtSignal(dict)
+    cursorMoved=pyqtSignal(float,float)
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(480,420);self.setMouseTracking(True)
+        self.local_map=None;self.bitmap=None;self.center=np.zeros(2);self.scale=28.
+        self.mode='pan';self.tilted=False;self.camera_yaw=0.;self.camera_pitch=.85
+        self.context='navigation';self.clouds={};self.history=None;self.history_frame=None
+        self.pose=None;self.path=[];self.route=[];self.initial=None;self.target=None
+        self.drag=None;self.hover=None;self.allow_nav_cloud=False;self.show_cloud=True
+        self.message='选择地图，或连接正在运行的原厂建图'
+
+    def set_map(self,local_map):
+        self.local_map=local_map;d=local_map['descriptor']
+        grid=np.asarray(local_map['data'],dtype=np.int8).reshape(d['height'],d['width'])[::-1]
+        pixels=np.empty((*grid.shape,4),dtype=np.uint8)
+        pixels[:]=[28,41,54,255];pixels[grid==0]=[59,77,89,255];pixels[grid==100]=[143,165,174,255]
+        pixels=np.ascontiguousarray(pixels)
+        self.bitmap=QImage(pixels.data,d['width'],d['height'],d['width']*4,QImage.Format_RGBA8888).copy()
+        self.fit_map();self.update()
+
+    def fit_map(self):
+        if self.context=='mapping' and self.history is not None and len(self.history):
+            points=self.history[:,:2];low=np.percentile(points,1,axis=0);high=np.percentile(points,99,axis=0)
+        elif self.local_map:
+            d=self.local_map['descriptor'];corners=np.array([pixel_to_world(x,y,d) for x,y in [(0,0),(d['width'],0),(0,d['height']),(d['width'],d['height'])]])
+            low=corners.min(axis=0);high=corners.max(axis=0)
+        else:return
+        self.center=(low+high)/2
+        self.scale=max(1,min((self.width()-100)/max(high[0]-low[0],1),(self.height()-100)/max(high[1]-low[1],1)))
+        self.update()
+
+    def project(self,points):
+        p=np.asarray(points,dtype=float)
+        if p.ndim==1:p=p.reshape(1,-1)
+        dx=p[:,0]-self.center[0];dy=p[:,1]-self.center[1]
+        if self.tilted:
+            a=self.camera_yaw;u=np.cos(a)*dx-np.sin(a)*dy
+            z=p[:,2] if p.shape[1]>2 else 0
+            v=(np.sin(a)*dx+np.cos(a)*dy)*np.cos(self.camera_pitch)+z*np.sin(self.camera_pitch)
+        else:u,v=dx,dy
+        return np.column_stack([self.width()/2+u*self.scale,self.height()/2-v*self.scale])
+
+    def unproject(self,pos):
+        return (self.center[0]+(pos.x()-self.width()/2)/self.scale,
+                self.center[1]-(pos.y()-self.height()/2)/self.scale)
+
+    def cloud(self,kind,points,frame):
+        previous=self.clouds.get(kind)
+        self.clouds[kind]=(points,time.monotonic(),frame)
+        if kind=='mapping':
+            if self.history_frame!=frame or previous is None or time.monotonic()-previous[1]>2:
+                self.history=None;self.history_frame=frame
+            self.history=points.copy() if self.history is None else np.concatenate([self.history,points])[-32000:]
+            if previous is None and self.context=='mapping':self.fit_map()
+        self.update()
+
+    def set_context(self,context):
+        self.context=context;self.mode='pan';self.drag=None
+        if context=='mapping':self.tilted=True
+        self.fit_map();self.update()
+
+    def paintEvent(self,event):
+        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.fillRect(self.rect(),QColor('#101b27'))
+        step=1
+        while step*self.scale<40:step*=2
+        while step*self.scale>130 and step>.125:step/=2
+        span=max(self.width(),self.height())/max(self.scale,.01)*2
+        p.setPen(QPen(QColor('#20303e'),1))
+        for axis in [0,1]:
+            first=math.floor((self.center[axis]-span)/step)
+            for index in range(first,first+min(200,int(span*2/step)+2)):
+                a=self.center.copy();b=a.copy();a[axis]=b[axis]=index*step;a[1-axis]-=span;b[1-axis]+=span
+                line=self.project([a,b]);p.drawLine(QPointF(*line[0]),QPointF(*line[1]))
+        if self.context=='navigation' and self.bitmap and self.local_map:
+            d=self.local_map['descriptor'];origin=np.array(pixel_to_world(0,0,d));col=np.array(pixel_to_world(1,0,d));row=np.array(pixel_to_world(0,1,d))
+            a,b,c=self.project([origin,col,row]);u=b-a;v=c-a
+            p.save();p.setTransform(QTransform(u[0],u[1],v[0],v[1],a[0],a[1]));p.drawImage(0,0,self.bitmap);p.restore()
+        if self.context=='navigation':
+            self.polyline(p,self.path,'#35d5bb',2)
+            self.polyline(p,[[x['x'],x['y']] for x in self.route],'#e9b95a',1.5,dashed=True)
+        cloud=self.clouds.get(self.context)
+        cloud_live=bool(cloud and time.monotonic()-cloud[1]<2)
+        xyz=None
+        if self.show_cloud and cloud_live and (self.context=='mapping' or self.allow_nav_cloud):
+            xyz=self.history if self.context=='mapping' else cloud[0]
+            if xyz is not None and len(xyz):
+                projected=self.project(xyz)
+                keep=(projected[:,0]>0)&(projected[:,0]<self.width())&(projected[:,1]>0)&(projected[:,1]<self.height())
+                projected=projected[keep];heights=xyz[keep,2]
+                bins=np.clip(((heights+.5)/.45).astype(int),0,5)
+                for group,color in enumerate(['#40afc9','#42d5cc','#77e3a8','#c3e47c','#f0c56d','#e88c76']):
+                    p.setPen(QPen(QColor(color),2))
+                    subset=projected[bins==group]
+                    if len(subset):p.drawPoints(QPolygonF([QPointF(x,y) for x,y in subset]))
+        if self.context=='navigation':
+            if self.initial:self.marker(p,self.initial,'#64c7ff','H')
+            if self.target:self.marker(p,self.target,'#f6ba63','G')
+            for i,point in enumerate(self.route):self.marker(p,point,'#f6ba63',str(i+1))
+            if self.pose:self.robot(p,self.pose)
+        if self.drag and self.mode!='pan':
+            p.setPen(QPen(QColor('#71e6d2'),2));p.drawLine(self.drag,self.hover or self.drag)
+        p.setPen(QColor('#a9bac8'));p.setFont(QFont(self.font().family(),10))
+        p.drawText(20,30,'原厂建图 · XYZ 点云' if self.context=='mapping' else '导航地图 · map')
+        if cloud_live and (self.context=='mapping' or self.allow_nav_cloud):
+            detail='%s  ·  本帧 %s 点  ·  显示 %s 点'%(cloud[2],cloud[0].shape[0],len(xyz) if xyz is not None else 0)
+        else:detail='等待原厂点云' if self.context=='mapping' else ('设置初始位姿后显示定位点云' if not self.allow_nav_cloud else '等待有效 TF 与新鲜点云')
+        p.drawText(20,51,detail)
+        p.setPen(QPen(QColor('#97adba'),2));bar=max(30,min(150,int(self.scale*step)))
+        p.drawLine(22,self.height()-30,22+bar,self.height()-30)
+        p.drawText(22,self.height()-39,'%.2g m'%(bar/self.scale))
+        p.setPen(QColor('#6f8a9d'));p.drawText(self.width()-155,self.height()-20,'拖拽平移 · 滚轮缩放')
+        if not self.local_map and self.context=='navigation':
+            p.setPen(QColor('#a9bac8'));p.drawText(self.rect(),Qt.AlignCenter,self.message)
+
+    def polyline(self,p,points,color,width,dashed=False):
+        if len(points)<2:return
+        p.setPen(QPen(QColor(color),width,Qt.DashLine if dashed else Qt.SolidLine))
+        p.drawPolyline(QPolygonF([QPointF(x,y) for x,y in self.project(points)]))
+
+    def marker(self,p,point,color,label):
+        pos=self.project([point['x'],point['y']])[0];a=QPointF(*pos)
+        p.setPen(QPen(QColor(color),2));p.setBrush(QColor('#142735'));p.drawEllipse(a,10,10)
+        p.setPen(QColor(color));p.drawText(QRectF(pos[0]-10,pos[1]-10,20,20),Qt.AlignCenter,label)
+        end=self.project([point['x']+.5*math.cos(point['yaw']),point['y']+.5*math.sin(point['yaw'])])[0]
+        p.drawLine(a,QPointF(*end))
+
+    def robot(self,p,pose):
+        x,y,yaw=pose['x'],pose['y'],pose['yaw']
+        v=np.array([[.35,0],[-.23,.2],[-.12,0],[-.23,-.2]])
+        rot=np.array([[math.cos(yaw),-math.sin(yaw)],[math.sin(yaw),math.cos(yaw)]])
+        vertices=self.project(v@rot.T+[x,y])
+        p.setBrush(QColor('#3ee0bd'));p.setPen(QPen(QColor('#b5ffed'),1.5))
+        p.drawPolygon(QPolygonF([QPointF(*a) for a in vertices]))
+
+    def mousePressEvent(self,event):
+        if event.button() not in [Qt.LeftButton,Qt.MiddleButton,Qt.RightButton]:return
+        self.drag=QPointF(event.pos());self.hover=self.drag;self.previous=event.pos()
+        self.panning=event.button()!=Qt.LeftButton or self.mode=='pan' or self.tilted
+
+    def mouseMoveEvent(self,event):
+        self.hover=QPointF(event.pos());x,y=self.unproject(event.pos());self.cursorMoved.emit(x,y)
+        if self.drag and self.panning:
+            delta=event.pos()-self.previous;self.previous=event.pos()
+            if self.tilted and event.buttons()&Qt.RightButton:
+                self.camera_yaw+=delta.x()*.01;self.camera_pitch=np.clip(self.camera_pitch+delta.y()*.01,.1,1.4)
+            else:
+                a=self.camera_yaw if self.tilted else 0
+                dx=-delta.x()/self.scale;dy=delta.y()/self.scale/max(.2,math.cos(self.camera_pitch) if self.tilted else 1)
+                self.center+=np.array([math.cos(a)*dx+math.sin(a)*dy,-math.sin(a)*dx+math.cos(a)*dy])
+        self.update()
+
+    def mouseReleaseEvent(self,event):
+        if self.drag is not None and not self.panning and self.context=='navigation' and self.local_map:
+            x,y=self.unproject(self.drag);end=self.unproject(event.pos());dx,dy=end[0]-x,end[1]-y
+            yaw=math.atan2(dy,dx) if math.hypot(dx,dy)>.03 else 0
+            self.pointPicked.emit(dict(x=x,y=y,yaw=yaw))
+        self.drag=None;self.update()
+
+    def wheelEvent(self,event):
+        factor=1.15 if event.angleDelta().y()>0 else 1/1.15
+        self.scale=min(600,max(.3,self.scale*factor));self.update()

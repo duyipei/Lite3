@@ -1,0 +1,179 @@
+Lite3 RTK v2.0.1 开发、部署与运维说明（2026-12-08，实机验收后更新）
+
+1. 范围与审查结论
+本次以 /opt/lite3-rtk/lite3_rtk_client.py 实际完整源码为依据。
+原程序已有 NTRIP 1.0/2.0、Basic 认证、HTTP/ICY 与 chunked 处理、GGA 校验和及
+5 秒新鲜度、CRC24Q 检验后 RTCM 串口写入、断流超时和 2~60 秒重连退避。
+不足：只解析 GGA 质量/卫星/差分龄期；启动时必须存在串口，拔掉后依赖 systemd
+每 5 秒重启；网络连接操作阻塞串口处理；状态日志每 5 秒且仅存 journal；无位置快照。
+审查时 NRestarts=200；隧道/客户端均 active、enabled；仅旧客户端占用 ttyUSB0。
+实际进程配置为 8002/AUTO/NTRIP1/GGA1秒，本地中继127.0.0.1:22101。
+系统 NTP 显示同步；服务 Python3.8.10 / pyserial3.4。
+未找到 lite3_rtk_client_pose.py，未复用未经审查的替代实现。
+旧服务 2026-12-08 15:07~15:08 CST 日志连续报告 GGA质量4、15~16星、差分龄期1秒；
+这是接收机固定解报告，不是外部实测厘米级误差，也不包含已验证双天线测向结果。
+
+2. 文件与架构
+/opt/lite3-rtk/lite3_rtk_client.py：唯一串口打开/读取/写入者、设备等待恢复、配置查询、快照。
+/opt/lite3-rtk/gnss.py：NMEA XOR、Unicore CRC32、GGA/GST/RMC/ZDA/THS/GSA/GSV、
+BESTNAVA/BESTPOSA/UNIHEADINGA、时间/状态/过期检查与精度字段。
+/opt/lite3-rtk/network.py：独立 NTRIP 线程；仅读取共享的新鲜GGA，输出有界RTCM队列。
+/opt/lite3-rtk/transport_legacy.py：保留实际旧版RTCM/Chunked/握手算法，不打开串口。
+/opt/lite3-rtk/storage.py：原子JSON文件和私有、fsync、限额JSONL轮转。
+/opt/lite3-rtk/rtk_status.py：只读取快照/历史日志；查看窗口与后台服务相互独立。
+/opt/lite3-rtk/rtk_control.py：通过私有请求目录向串口所有者请求限定的查询/消息操作。
+/etc/lite3/rtk-observer.env：不含认证信息的观察器参数。
+/etc/systemd/system/lite3-rtk-client.service.d/20-observer.conf：现有服务的目录/权限设置。
+/usr/local/bin/rtk-status、/usr/local/bin/rtk-control：简短命令。
+/usr/local/sbin/lite3-rtk-rollback：受保护备份恢复入口。
+未修改原厂导航、建图、NDT、TF、避障或运动控制；没有ROS发布器或运动指令接口。
+未修改3090账号、SSH全局设置、隧道单位、操作系统、ROS或波特率；未提交/推送Git。
+
+3. 接收机协议与配置规则
+官方来源（字段按官方表实现，未依赖其它品牌同名消息）：
+https://www.unicore.com/assets/upload/file/Unicore_Reference_Commands_Manual_For_N4_High_Precision_Products_V2_CH_R1_1.pdf
+https://en.unicorecomm.com/uploads/file/Unicore%20Reference%20Commands%20Manual%20For%20N4%20High%20Precision%20Products_V2_EN_R1.14.pdf
+新版英文手册将双天线航向定义为真北顺时针、ANT1->ANT2；旧版中文措辞存在歧义，
+转换按新版英文定义。安装方向、机头偏角和实际天线数量仍须现场核实。
+HEADINGA 是其它协议中常见的兼容名称，当前不假设UM982支持，也不发送该命令。
+优先使用实际固件支持的 UNIHEADINGA；THS解析可用于已经输出的有效自主测向消息。
+BESTNAVA：解状态、位置类型、十进制度经纬度、海拔H、大地水准面差N、WGS84标识、
+三个方向标准差、差分龄期、解龄期、跟踪/解算卫星数。头部 GPS周、周内毫秒、
+接收机闰秒、FINE时间状态用于计算完整UTC。UNKNOWN时间不冒充有效日期。
+UNIHEADINGA：SOL_COMPUTED与允许的载波解类型、基线长、航向、俯仰、两个角标准差。
+NONE/INS/无基线/无FINE时间不输出有效双天线测向；不以RMC/VTG航迹角代替航向。
+GGA：UTC时分秒、原始度分字段/半球、质量、卫星、HDOP、H、N、差分龄期。
+GST：关联GGA的UTC时刻、误差椭圆和纬/经/高标准差；不同历元的不混用。
+GSA：保留各talker/system的DOP和参与卫星ID，不把多个星座DOP虚构成合成DOP。
+顶层PDOP/VDOP来自最近一条GSA，dop_source与gsa_by_system标明来源。
+GSV：仅合并完整且及时的分包组；保留talker、信号ID、卫星ID、仰角/方位/CN0。
+不把多频信号条目数量冒充独立卫星数量，未知星座明确标记unknown。
+
+新服务接管串口后先被动读取并执行 VERSIONA、CONFIG、MODE、UNILOGLIST 只读查询，
+将原始配置保存在 /var/lib/lite3-rtk/receiver-original.json 和 protocol.jsonl。
+VERSION仅保存型号/固件，不保存或展示序列号及授权字串。
+R4.10的$command/$CONFIG/$MODE诊断应答采用包含起始$的XOR；标准定位NMEA仍排除$。
+两种校验路径严格按消息类型区分，不放宽坏校验和的位置帧。
+随后一次性探测 BESTNAVA、UNIHEADINGA；只有在实机确认型号、固件、原始配置及
+消息响应后，执行 rtk-control enable 才请求缺失的1秒周期消息。
+当前已启用的周期输出优先保留，不改变它们原本频率。
+额外消息只发送当前端口的 '<消息> 1'；不改变模式/波特率，不执行FRESET/SAVECONFIG。
+新增消息保存在 message-profile.json，重连后检查并补开；可用 rtk-control restore
+只停止本次新增的消息。绝不执行不带消息名的UNLOG。
+实际固件、消息列表与观测周期：安装后通过rtk-status --json及protocol日志核实。
+
+4. 数据接口与语义
+/run/lite3-rtk/latest.json，schema_version=lite3-rtk/2，0700目录/0600文件；
+文件先写临时文件、fsync、原子替换，消费者无需打开GNSS串口。
+timestamp：快照生成的系统UTC；position_received_at：该位置的Jetson系统接收UTC。
+gnss_time：GNSS完整UTC，来源为FINE的GPS周/周内毫秒减接收机闰秒，或RMC/ZDA日期+
+GGA时间；没有日期时仅gnss_utc_tod有效，绝不使用系统日期补造GNSS日期。
+snapshot_monotonic_s+boot_id用于同一开机周期的过期判断，避免系统时钟跳变误判。
+system_minus_gnss_s比较接收时刻与测量时刻，包含传输/输出延迟，不是纯时钟校准值。
+经纬度同时输出float与未主动舍入的decimal文本、原始GGA度分字段。终端显示11位
+小数仅用于呈现；不表示11位定位精度。
+altitude_msl_m=H；geoid_separation_m=N；ellipsoid_height_m=h=H+N。缺任一高度则h为空。
+position_valid/data_valid：当前串口连接且合法GNSS解未过期。NO_FIX/手动/模拟/航迹推算
+不当作有效GNSS位置。重复冻结的历元、倒序消息、坏校验和和过期数据被拒绝/失效。
+gga_quality保留当前原始码；fix_type为当前有效状态；reported_fix_type保留最后报告状态。
+sigma_lat_m/sigma_lon_m/sigma_alt_m是接收机报告的1sigma估计，不是外部验证的误差。
+horizontal_std_rss_m=sqrt(sigma_lat^2+sigma_lon^2)，是明确标记的派生RSS；不是HDOP换算。
+position_covariance_enu_m2为E/N/U方向对角矩阵，经度方差在E、纬度方差在N；
+未知相关项以DIAGONAL_KNOWN标记；缺标准差时为null/UNKNOWN。大地水准面模型不确定度
+未知，不能把这份垂直方差当作含全部模型误差的椭球高精度证明。
+heading_deg为有效GNSS双天线真航向；heading_raw_deg保留原始角，必须结合heading_valid。
+heading_solution_status/type、baseline_length_m、heading_std_deg、pitch_deg/pitch_valid
+分别保留协议状态和估计；pitch描述天线基线，不默认等于机器狗俯仰。
+baseline_yaw_enu_rad=wrap(pi/2-heading_deg*pi/180)。body_yaw_enu_rad默认null。
+实测后配置HEADING_INSTALL_YAW_OFFSET_DEG：从基线ENU方向到机头前向的逆时针偏角，
+机身yaw=wrap(基线ENUyaw+安装偏角)。不更改接收机内部HEADING OFFSET。
+course_over_ground_deg独立保存运动航迹角，绝不作为双天线或机身朝向。
+coordinate_frame=WGS84；correction_service_reference_epoch=2005.0是服务商标注；
+coordinate_reference_epoch=null表示接收机具体坐标实现/参考历元尚未独立验证。
+antenna_reference_point默认ANT1接收机输出点；物理ARP/APC、杆臂和标定关系尚未测量。
+原始WGS84数据不做GCJ-02转换。未来ROS节点可只读此接口，不需要改现有TF。
+
+5. 持久化、查询与磁盘限额
+/var/log/lite3-rtk/positions.jsonl[.1~.15]：每秒位置/质量/角度/时间和连接计数。
+/var/log/lite3-rtk/events.jsonl[.1~.7]：运行起止、fix切换、串口/网络/消息操作事件。
+/var/log/lite3-rtk/protocol.jsonl[.1~.3]：接收机配置查询、每60秒卫星/消息诊断。
+/var/log/lite3-rtk/raw.jsonl[.1~.7]：可选原始GNSS；默认关闭，需rtk-control raw-on。
+目录0700、文件0600、服务用户ysc；独立于journal，正常重启和GPS拔掉不删除历史。
+每条日志fsync。轮转后仍保持文件权限。异常断电造成的末条不完整JSON查询时跳过。
+默认最大312MiB（位置256+事件16+协议8+可选原始32），剩余空间小于128MiB时停止
+继续扩展日志并标记persistence_ok=false；客户端继续通信，限频输出错误。
+默认保留时间由实际记录大小决定，不能无限保留。任意时段查询仅限尚未轮转淘汰的数据。
+固定解/浮点解比例按记录样本计算；同时给总样本和有效位置样本分母，停机空档不算样本。
+事件以系统接收时间筛选；GNSS时间筛选的事件统计仍明确标为系统时间口径。
+
+6. 完整常用命令（在Jetson用ysc执行）
+rtk-status
+rtk-status --once
+rtk-status --json --once
+journalctl -u lite3-rtk-client.service -f
+rtk-status --history
+rtk-status --history --since 2026-12-08T14:00:00+08:00 --until 2026-12-08T17:00:00+08:00
+rtk-status --history --since 2026-12-08T06:00:00Z --until 2026-12-08T09:00:00Z --records --fixed-only --limit 20
+rtk-status --history --time-basis gnss --since 2026-12-08T06:00:00Z
+rtk-control probe
+rtk-control enable
+rtk-control restore
+rtk-control raw-on
+rtk-control raw-off
+systemctl is-active lite3-rtk-tunnel.service lite3-rtk-client.service
+systemctl is-enabled lite3-rtk-tunnel.service lite3-rtk-client.service
+sudo systemctl start lite3-rtk-client.service
+sudo systemctl stop lite3-rtk-client.service
+sudo systemctl restart lite3-rtk-client.service
+sudo systemctl restart lite3-rtk-tunnel.service
+fuser -v /dev/ttyUSB0
+timedatectl status
+
+停止客户端会停止RTCM注入；查看器退出不停止客户端。
+默认纯SSH一次查看：ssh ysc@10.119.1.171 rtk-status --once
+持续查看：ssh -t ysc@10.119.1.171 rtk-status
+若非交互SSH找不到命令，使用 /usr/local/bin/rtk-status。
+
+7. 异常恢复
+GPS缺失：进程保持运行，每2秒重试固定by-id设备，等待事件最多每60秒一条。
+拔掉：关闭失效句柄、清空位置/航向/GGA及旧RTCM会话，快照置无效；不靠systemd重启。
+插回：自动打开同一by-id，重建消息状态；NTRIP须等新鲜合法GGA后恢复。
+网络/隧道/RTCM断流：网络线程退避2~60秒；认证401/403至少60秒，重复失败上限300秒。
+RTCM逐帧CRC24Q；队列最多128帧且超过2秒/旧设备会话的包不会注入串口。
+串口读取持续进行；连接握手不会阻塞串口。异常进程退出仍由原systemd服务10秒后重启。
+定位/航向默认4秒过期；客户端快照本身超过5秒或来自旧boot则查看器不显示有效数据。
+
+8. 验证范围（等待实际安装后更新实机部分）
+离线测试为37个协议/持久化/配置保护测试及2个端到端PTY/caster测试，共39项。
+首次部署38项已在Jetson通过；v2.0.1增加了真实固件诊断应答的校验和回归用例。
+覆盖：正负经纬度/原始精度、高度和缺失值、NMEA/厂商CRC、RTCM损坏丢弃、ICY/HTTP
+chunked分片、认证退避/GGA上传、断流重连、串口拔插模拟、NO_FIX/数据过期、实例锁、
+仪表盘独立性、日志权限/轮转/可重读。
+测试消息明确为模拟，绝不作为实测位置数据。实际物理拔插、户外双天线朝向、
+静态绝对精度、重启后恢复及原厂导航业务健康仍需对应实机验收。
+
+9. 安装与回滚
+部署包位于 /home/ysc/lite3-rtk-upgrade，单次sudo命令：
+sudo python3 /home/ysc/lite3-rtk-upgrade/install.py
+安装器先离线测试、比对已审查旧源码，再将原程序、现有unit、凭据env和被覆盖文件
+备份至 /var/backups/lite3-rtk/<UTC时间>/，root0700、备份文件0600，禁止外传备份。
+随后停止旧客户端、确认ttyUSB0无人占用、安装、reload并启动现有服务。
+健康检查失败则自动回滚；不会停止/重建隧道，也不会主动重启机器狗。
+手动恢复：sudo lite3-rtk-rollback
+指定备份：sudo lite3-rtk-rollback /var/backups/lite3-rtk/<UTC时间>
+首次升级前的明确恢复点为 /var/backups/lite3-rtk/20261208T073145Z。
+v2.0.0->v2.0.1修正通过以下一次命令安装，同时仅断开/恢复已识别GNSS的CP210x驱动接口：
+sudo python3 /home/ysc/lite3-rtk-upgrade/install.py --update --test-serial
+该测试不操作USB供电、Wi-Fi、其它USB设备或导航；真实拔线未由远程软件冒充执行。
+回滚通过原串口所有者停掉本次新增输出后恢复文件，不删除定位日志或原始备份。
+接收机消息改动不存NVRAM；异常断电可能使未保存的附加输出消失，服务会核查后补开。
+
+10. 室外复验
+将天线放在开阔天空，确认ANT1/ANT2实物、连接、稳固基线及周边遮挡；不启动导航。
+检查串口唯一占用、时钟同步、GGA秒级持续上传、RTCM有效帧/写入增长、差分龄期。
+静置采集至少10~20分钟，记录GGA4/5比例、标准差、差分龄期、卫星数及断流次数。
+只有实机SOL_COMPUTED+有效载波解/非零基线才验收双天线测向；与实测基线方向核对
+顺时针真北定义、标准差和俯仰，再标定机身安装偏角。
+厘米级绝对误差须与已知控制点/独立测量比较，固定解报告与低标准差不能代替这一步。
+需要验证物理拔插时，保持机器狗静止，拔掉并插回GNSS USB，确认PID不变、快照
+先无效后恢复且历史记录仍在；此动作本次不远程假冒为已物理执行。

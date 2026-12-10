@@ -1,0 +1,9 @@
+artifacts/
+logs/
+results/
+models/
+.venv/
+__pycache__/
+*.pyc
+core
+core.*

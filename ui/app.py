@@ -1,0 +1,58 @@
+"""python3 -m ui.app [--demo]；默认离线，不自动连接。"""
+import argparse
+import os
+from pathlib import Path
+import sys
+import signal
+from PyQt5.QtCore import QTimer,Qt
+from PyQt5.QtGui import QFontDatabase,QFont
+from PyQt5.QtWidgets import QApplication
+from .window import ConsoleWindow
+
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--demo',action='store_true')
+    parser.add_argument('--connect',action='store_true',help='Connect the UI only; never sends a navigation goal')
+    parser.add_argument('--map',dest='map_yaml',type=Path,help='Preselect a local map YAML')
+    parser.add_argument('--vision',action='store_true',help='Start/reuse the existing Jetson vision service, then show both previews')
+    parser.add_argument('--vision-fps',type=int,choices=[5,10,15,20],default=5)
+    parser.add_argument('--screenshot',type=Path);parser.add_argument('--mapping',action='store_true')
+    parser.add_argument('--quit-after',type=float)
+    args=parser.parse_args()
+    if args.demo and args.vision:parser.error('演示模式不能启动真实识别')
+    if (args.screenshot or args.quit_after) and not args.demo:parser.error('自动截图和定时退出只用于离线演示')
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    app=QApplication(sys.argv[:1]);app.setApplicationName('Lite3 Console')
+    root=Path(__file__).resolve().parents[1]
+    family=None
+    for font in (root/'dependencies/rootfs/usr/share/fonts').rglob('*.ttc'):
+        ident=QFontDatabase.addApplicationFont(str(font))
+        names=QFontDatabase.applicationFontFamilies(ident)
+        if names:family=names[0];break
+    app.setFont(QFont(family or 'Sans Serif',10))
+    window=ConsoleWindow(args.demo);window.show()
+    if args.map_yaml:
+        path=args.map_yaml.resolve(strict=True)
+        if path not in window.map_entries:window.map_entries.append(path);window.map_combo.addItem(path.stem)
+        window.map_combo.setCurrentIndex(window.map_entries.index(path))
+    if args.connect and not args.demo:
+        QTimer.singleShot(200,window.connect_robot)
+        window.startup_verify_timer=QTimer(window);window.startup_verify_timer.setInterval(250)
+        def verify_connected_map():
+            if window.session.fresh and window.session.selected:
+                window.startup_verify_timer.stop();window.verify_map()
+        window.startup_verify_timer.timeout.connect(verify_connected_map);window.startup_verify_timer.start()
+    def stop_viewer(*unused):
+        window.video.shutdown();window.link.close();app.quit()
+    signal.signal(signal.SIGTERM,stop_viewer);signal.signal(signal.SIGINT,stop_viewer)
+    app.aboutToQuit.connect(window.video.shutdown)
+    window.video.fps.setCurrentIndex([5,10,15,20].index(args.vision_fps))
+    if args.vision:QTimer.singleShot(700,lambda:window.video.manage('ensure'))
+    if args.mapping:QTimer.singleShot(400,lambda:window.page('mapping'))
+    if args.screenshot:
+        args.screenshot.parent.mkdir(parents=True,exist_ok=True)
+        QTimer.singleShot(1600,lambda:window.grab().save(str(args.screenshot)))
+    if args.quit_after:QTimer.singleShot(int(args.quit_after*1000),app.quit)
+    return app.exec_()
+
+if __name__=='__main__':raise SystemExit(main())

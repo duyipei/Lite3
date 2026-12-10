@@ -1,0 +1,66 @@
+"""识别原厂 ROS launch 的导航进程；仅在显式结束操作时发正常 SIGINT。"""
+from pathlib import Path
+import os
+import signal
+
+FACTORY='/home/ysc/lite_cog_ros2/'
+PROJECT='/home/ysc/lite3_patrol_project/'
+
+def launch_matches(args):
+    # ros2 可能是 python3 的脚本参数，也可能是可执行入口。
+    if 'launch' not in args:return False
+    i=args.index('launch')
+    if not any(a.endswith('/ros2') and '/opt/ros/foxy/' in a for a in args[:i]):return False
+    tail=[a for a in args[i+1:] if a!='--noninteractive']
+    if tail[:2]==['hdl_localization','lite_localization.launch.py']:return True
+    return bool(tail and tail[0].startswith((PROJECT+'results/',PROJECT+'console_v2/results/')) and tail[0].endswith('/native_named.launch.py'))
+
+def launch_candidates():
+    result=[]
+    for directory in Path('/proc').iterdir():
+        if not directory.name.isdigit():continue
+        try:
+            args=[s.decode() for s in (directory/'cmdline').read_bytes().split(b'\0') if s]
+            stat=(directory/'stat').read_text();start=stat[stat.rfind(')')+2:].split()[19]
+            if launch_matches(args):result.append((int(directory.name),start,args))
+        except (OSError,UnicodeError):pass
+    return result
+
+def request_navigation_stop():
+    candidates=launch_candidates()
+    if len(candidates)!=1:raise ValueError('无法确认唯一原厂导航 launch；请在其原始终端正常退出')
+    pid,start,args=candidates[0]
+    # 发送前再次核对进程身份，禁止 pkill 和遍历杀子进程。
+    current=launch_candidates()
+    if (pid,start,args) not in current:raise ValueError('导航进程身份已变化，请重新核验')
+    # 原始终端的 interactive launch 未必转发仅发给父 PID 的 SIGINT。
+    # 先拍下该 launch 的子树，只处理原厂路径内已知导航节点，禁止整个进程组信号。
+    records={}
+    for directory in Path('/proc').iterdir():
+        if not directory.name.isdigit():continue
+        try:
+            raw=(directory/'stat').read_text();fields=raw[raw.rfind(')')+2:].split()
+            argv=[x.decode() for x in (directory/'cmdline').read_bytes().split(b'\0') if x]
+            records[int(directory.name)]=(int(fields[1]),fields[19],argv)
+        except (OSError,UnicodeError):pass
+    descendants={pid}
+    for _ in range(10):
+        before=len(descendants)
+        descendants.update(child for child,(parent,_,__) in records.items() if parent in descendants)
+        if len(descendants)==before:break
+    allowed={'hdl_localization_composition','controller_server','planner_server','bt_navigator',
+             'map_server','lifecycle_manager','recoveries_server','static_transform_publisher','rviz2'}
+    children=[]
+    for child in descendants-{pid}:
+        _,started,argv=records[child]
+        if argv and Path(argv[0]).name in allowed and argv[0].startswith((FACTORY,'/opt/ros/foxy/')):
+            children.append((child,started,argv))
+    os.kill(pid,signal.SIGINT)
+    for child,started,argv in children:
+        try:
+            raw=Path('/proc',str(child),'stat').read_text()
+            now=raw[raw.rfind(')')+2:].split()[19]
+            cmd=[x.decode() for x in Path('/proc',str(child),'cmdline').read_bytes().split(b'\0') if x]
+            if now==started and cmd==argv:os.kill(child,signal.SIGINT)
+        except (ProcessLookupError,FileNotFoundError):pass
+    return pid

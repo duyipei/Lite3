@@ -1,25 +1,34 @@
-# Runtime output and machine-specific build products; keep maps and visual DBs.
-/bags/
-/logs/
-# Private complete Jetson snapshots, including raw recordings and local builds.
-/archives/
-**/build/
-**/install/
-**/install_merged/
-**/log/
-**/deps_install/
-**/build_livox_sdk2/
-**/__pycache__/
-*.pyc
-# Private factory VOA copy is generated on Jetson; license is not redistributable.
-/voa_overlay_ws/
-# Optional downloaded visual-matching dependencies; model weights live in ~/.cache.
-/tools/pnp_lab/
-**/.ssh/
+recovery/
+backups/
+secure/
+*.env
+results/
+maps/
+dependencies/
+map_tools_ws/build/
+map_tools_ws/install/
+map_tools_ws/log/
+__pycache__/
+ui/routes/*.json
+
+# 本地认证、编辑器与构建产物
 .env
 .env.*
+!.env.example
 *.pem
+*.key
 id_rsa*
 id_ed25519*
-/LITE3_VISUAL_SEARCH_STRATEGY=startup_then_global
-fast_livo2_ws/fast-livo2-deep-robotics/src/FAST-LIVO2/Log/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.idea/
+.vscode/
+.DS_Store
+**/.git
+**/.git/
+**/build/
+**/install/
+**/log/
+**/logs/
