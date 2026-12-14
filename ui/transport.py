@@ -127,6 +127,14 @@ class DemoLink(QObject):
         for kind in ['navigation','mapping']:
             self.packet.emit(dict(type='cloud',epoch=self.epoch,kind=kind,topic='/aligned_points' if kind=='navigation' else '/cloud_registered',
                 frame='map' if kind=='navigation' else 'camera_init',count=len(xyz),xyz=encode_cloud(xyz),stamp_ns=self.phase*1e9))
+        # Explicit offline demo only; production data comes exclusively from /path.
+        waypoints=np.array([[.25,.2,0],[.25,.65,0],[.55,.65,0],[.55,.4,0],[.7,.4,0]],dtype='<f4')
+        waypoints[:,0]=d['position'][0]+waypoints[:,0]*d['width']*d['resolution']
+        waypoints[:,1]=d['position'][1]+waypoints[:,1]*d['height']*d['resolution']
+        x,y,z=map(float,waypoints[-1])
+        self.packet.emit(dict(type='mapping_trace',epoch=self.epoch,topic='/path',frame='camera_init',
+            session_id='demo-only',count=len(waypoints),xyz=encode_cloud(waypoints),stamp_ns=int(self.phase*1e9),
+            pose=dict(x=x,y=y,z=z,yaw=0.)))
 
     def close(self):
         self.timer.stop();self.lost.emit('演示结束')

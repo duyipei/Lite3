@@ -66,6 +66,7 @@ def main():
     p.add_argument('command',choices=['start','ensure','set-fps','stop','status'])
     p.add_argument('--config')
     p.add_argument('--fps',type=float)
+    p.add_argument('--mode',choices=['raw','infer','draw','http'],default='http')
     p.add_argument('--duration',type=float,default=0)
     p.add_argument('--startup-timeout',type=float,default=120,help='Allow cold CUDA/engine initialization without premature termination')
     p.add_argument('--name',help='Optional run directory name')
@@ -98,7 +99,7 @@ def main():
         if directory.exists():raise SystemExit('Run directory already exists; use a new --name')
         directory.mkdir();run_id=uuid.uuid4().hex
         args=['bash',str(ROOT/'deployment/run_detector.sh'),'--run-dir',str(directory),'--run-id',run_id,
-              '--duration',str(a.duration)]
+              '--duration',str(a.duration),'--mode',a.mode]
         if a.config:args+=['--config',str(Path(a.config).resolve())]
         if a.fps is not None:args+=['--fps',str(a.fps)]
         console=ROOT/'logs'/(name+'.log')

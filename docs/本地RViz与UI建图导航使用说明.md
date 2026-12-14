@@ -11,7 +11,7 @@ cd /home/duyipei/Lite3_Projects/lite3_patrol_project
 bash navigation/start_factory_console.sh --connect --map maps/factory/indoor_20261209_1_edit.yaml
 ```
 
-打开 UI、连接并只读核验所选地图，不自动发布初值或导航目标。广角原始画面及 Jetson YOLO 画面继续使用已有视频接口。需要显式启动已部署视觉服务时再增加 `--vision --vision-fps 5`。
+打开 UI、连接并只读核验所选地图，不自动发布初值或导航目标。地图与 Jetson YOLO 识别画面各占一半，UI 仅接收识别画面，继续使用已有视频接口。需要显式启动已部署视觉服务时再增加 `--vision --vision-fps 20`；默认目标为 20 FPS，实际帧率以界面指标为准。
 
 单独打开本机 RViz：
 
@@ -56,7 +56,7 @@ bash navigation/start_local_rviz.sh maps/factory/indoor_20261209_1_edit.yaml --m
 1. 正常结束当前导航，保持机器人静止。
 2. 进入“建图观测”，填写全新地图名，例如 `indoor_20261209_2`。禁止使用已有地图名或默认 `lite3`。
 3. 勾选静止及现场遥控确认，点击“开始原厂建图”。若传感器刚准备，等待雷达与 IMU 数据就绪后再次点击；不会启动第二个雷达驱动。
-4. UI 显示 `/cloud_registered` 的真实 XYZ 点云，可旋转、缩放及适应视图。室外/室内扫图移动仅由现场人员使用原厂遥控器完成。
+4. 从点击开始到原厂真正输出数据之间请一直保持静止。点云和轨迹开始更新后，UI 检查头 3 秒轨迹。最大位移超过 12 厘米会提示重新建图，样本不足时显示无法确认。此提示仅供现场判断，不能证明已经水平。UI 显示 `/cloud_registered` 的真实 XYZ 点云，可旋转、缩放及适应视图。室外/室内扫图移动仅由现场人员使用原厂遥控器完成。
 5. 点击“保存并结束建图”。正常 SIGINT 退出 Faster-LIO，等待 PCD 保存完成；保存退出期限延长至 90 秒，避免默认五秒期限过早终止保存。
 6. UI 自动下载 PCD，检查 SHA256，复用恢复的原厂 my_octomap 转换为 PGM/YAML，再用 Galactic map_server 回读核验。随后以新名字同步三件套到 Jetson，新增地图进入列表。
 7. 转换或同步失败时原始 PCD 和日志保留；可点击“转换并同步已保存地图”重试。成功记录会持久保存，重开 UI 不会无故重复转换同一建图批次。
@@ -65,13 +65,13 @@ bash navigation/start_local_rviz.sh maps/factory/indoor_20261209_1_edit.yaml --m
 
 ### 输出隔离方式
 
-原厂 Faster-LIO ELF 内只有一处硬编码的 `/home/ysc/lite_cog_ros2/system/map/lite3` 路径常量。本轮为每次建图创建独立可执行副本，只用**等长的相对路径常量**替换这 40 个字节，保留其余字节不变；没有修改原厂 ELF、源码、IEKF、iVox、外参或 c16 参数。不能使用 NUL 补齐短字符串，因为编译器可能保留 C++ 字符串长度。
+UI 读取 Jetson 已安装的 `faster_lio/launch/mapping_c16.launch.py`，核验版本后执行原厂 `generate_launch_description()`，直接保留原厂参数声明和 Faster-LIO 节点，排除最后的 RViz 动作。机载建图进程单独加载 Foxy 和原厂 slam 环境。UI 默认显示 `/cloud_registered` 与 `/path`，不自动打开任一端的 RViz。显示抽样不参与建图或保存。短时暂停保留同一批次的历史点云并标记状态，新批次清空旧显示。
 
-程序在独立 job 目录运行，PCD、Log/traj.txt 和 ROS 日志均保存于该批次目录。每次保留 `binary_isolation.json`、原厂二进制 SHA256、原地图指纹和最终保存记录。没有移动、重命名、覆盖或挂载替换原厂地图目录。
+`bwrap` 仅为本次进程创建挂载视图，原厂工作空间只读，将硬编码的 `system/map` 映射到本批次的空 `output/`。隔离失败即退出。UI 只在原厂正常结束后校验 `output/lite3.pcd` 和命名副本。原厂二进制、配置、launch 与已有地图均做前后指纹比对。保存仍预留 90 秒退出时间。同步新地图沿用原有转换与同名文件保护。
 
-实际机器人启动的仍是现存 Faster-LIO 算法；只更换副本中的保存路径和 launch 退出等待期限。现存 c16/Mid-360 配置差异和机载 NDT 历史改动未被悄悄“修正”，本轮也没有把现存安装版本宣称为厂家签名的纯原版发布物。
+改动不调整外参、重力对齐或栅格高度。正式验收需要在同一批输入下比较点云、轨迹和栅格。此前的测试属于旧版记录。
 
-## 4. 实际验收
+## 4. 旧版实际验收
 
 | 项目 | 实际结果 |
 |---|---|
@@ -108,7 +108,7 @@ python3 scripts/test_isolated_action.py
 | `rviz/factory_rviz_transport.py` | 复用恢复的消息桥，增加现有认证、点云限流、地图版本及 NDT 条件校验 |
 | `ui/backend/console_readiness.py` | 初值、匹配状态、TF 与时间基准判断 |
 | `ui/backend/console_factory_jobs.py` | 准备原厂传感器和所选地图的导航入口 |
-| `ui/backend/factory_isolated_mapping.py` | 独立建图可执行副本与保存路径隔离、完整性核验 |
+| `ui/backend/factory_isolated_mapping.py` | 原厂建图节点复用、进程级输出隔离、完整性核验 |
 | `ui/backend/factory_console_map_service.py`、`factory_console_agent.py` | UI 建图/导航请求和实际 ROS 状态接口 |
 | `ui/core.py`、`ui/window.py`、`ui/map_workflow.py` | 操作状态、按钮原因、建图保存转换同步 |
 | `ui/app.py`、`ui/transport.py` | 指定地图/连接入口和首次连接等待 |
@@ -128,3 +128,33 @@ python3 /home/ysc/lite3_patrol_project/scripts/factory_named_maps.py navigation 
 ```
 
 原厂默认建图脚本保持原样，但其固定保存路径可能覆盖默认地图；本轮新增 UI 独立保存入口解决的是该项覆盖问题，回退不应把测试地图写回默认 `lite3.pcd`。不需要回退 RTK、隧道、CUDA、TensorRT、ROS 或 YOLO 模型，它们未被修改。
+
+
+## 2026-12-10 控件交互更新
+
+地图、巡航路线、视频帧率下拉框及 X/Y/朝向数字框均禁止滚轮改值；使用右侧下拉箭头、上下箭头、鼠标点击或键盘操作。地图视口滚轮缩放保持可用。现场导航确认项显示独立方框和对勾，默认不自动勾选。已通过 45 项离线 UI 测试；控件预览见 `ui/screenshots/explicit_controls_detail_20261210.png`。当前已运行窗口没有被重启，下次重新打开 UI 时加载新控件；未修改机载导航或发送目标。
+
+## 2026-12-10 导航退出确认与电量读取
+
+修复了退出后旧 Action 目标、lifecycle 状态及未应答请求残留的问题。现在“结束当前导航进程”先取消当前目标/巡航，再请求正常退出，最后根据实际进程确认完成。仅收到退出请求应答不会显示完成；20秒仍未退出会提示检查日志，不自动强杀或重发导航。非交互式 Foxy launch 只向父进程发送一次 SIGINT，由 launch 转发给子进程，避免重复中断清理。
+
+确认退出后，UI 清除旧初值确认和等待状态。下一轮请点击“加载所选地图”，重新设置初始位姿并等待 NDT 确认，再执行目标。若只想取消当前任务而保留定位/Nav2，可使用“取消当前点”或“取消多点巡航”。重新打开旧 UI 窗口才能加载本次前端与内存适配器修复。
+
+55项本地回归测试通过；Jetson 的 localhost ROS 域94完成两轮模拟退出、重新加载和重新初始化，3个模拟目标均可接受和取消，测试域速度发布者为0。未重演正式导航进程退出或真实运动测试。首次隔离测试在第二次设置初值后误用了之前的就绪快照，已修正测试等待条件为初值之后的新 TF 和收敛状态，重测通过。记录位于 `results/ui_stop_battery_20261210/`。备份位于 `backups/ui_stop_battery_20261210_153957/`。
+
+实时电量的真实来源是底盘向 Jetson UDP 43897 发送的状态帧：code=2305，data size=208，`RobotState.battery_level` 为0～100百分比。当前已审查版本包含 `robot_policy_state` 字段，不能照搬其他 SDK 版本的字节偏移。原厂头文件与[官方状态接口说明](https://developer.deeprobotics.cn/docs/lite3/interfaces/control/state/)均有 `battery_level`，但当前原厂 MotionReceiver 没有发布 ROS 电量话题。
+
+开发端执行以下命令，采样2秒后返回最后一次真实电量及样本数：
+
+```bash
+cd /home/duyipei/Lite3_Projects/lite3_patrol_project
+python3 scripts/read_robot_battery.py --seconds 2
+```
+
+命令复用受限认证文件，经 SSH 调用 `sudo tcpdump -p` 复制指定状态包，不绑定原厂 UDP 端口、不修改服务、不发送运动指令；密码仅通过标准输入传给 sudo。无权限、无包或协议不匹配时明确报错，不推测电量。原始包与解码验证分别保存在 `recovery/private/battery_state_passive_20261210.pcap` 和 `results/battery_passive_check_20261210.json`，最新实读见 `results/ui_stop_battery_20261210/latest_live_battery.json`。
+
+UI 顶部电量栏现已接通持续实时数据：已有新鲜 BatteryState 时优先使用；没有该话题时，自动建立独立只读 SSH 电量通道，从底盘状态包读取 `battery_level`。正常打开 UI 即可显示，无需额外运行电量脚本或加载导航。显示约每秒刷新，低于20%使用橙色，断连或数据超过3秒显示“—”。鼠标停在电量上可查看数据来源或连接错误。
+
+新通道复用受限认证文件，sudo 密码通过标准输入发送，不写入配置、参数或日志。`tcpdump -p` 不启用混杂模式，打开捕获后降权为登录用户，不绑定 UDP 43897。每次采集设置30秒退出上限，UI 自动换新通道，避免退出窗口后无限残留进程。关闭窗口或断开机器狗连接时，UI 清理自己持有的读取连接；不会重启原厂服务。SSH/权限不可用时只显示未知，不影响建图、导航和视频通道。
+
+新增 `ui/battery.py`；`ui/backend/console_battery.py` 支持分段 pcap 解码与缓冲限额；`ui/window.py` 接入电量栏，`ui/app.py` 补充退出清理。61项本地测试通过。真实 xcb 窗口已验证连续刷新、30秒后自动换通道和停止读取后立即清空；截图与结果位于 `results/ui_live_battery_20261210/`，修改前备份位于 `backups/ui_live_battery_20261210_155314/`。该验证没有连接导航适配器或发送运动指令，原厂文件未修改。

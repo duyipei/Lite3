@@ -1,6 +1,4 @@
 """Factory mapping jobs and verified map-file installation; no motion API."""
-import ast
-import copy
 import json
 import os
 from pathlib import Path
@@ -13,48 +11,6 @@ import uuid
 import factory_named_maps as named
 
 SUFFIXES = ('pcd', 'pgm', 'yaml')
-
-
-def headless_mapping_launch(source):
-    """Replace only the factory RViz action with an empty launch group."""
-    tree = ast.parse(source)
-    rviz, mapping, nodes = [], [], []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        function = getattr(node.func, 'id', getattr(node.func, 'attr', ''))
-        if function in ('ExecuteProcess', 'IncludeLaunchDescription', 'ComposableNodeContainer', 'LoadComposableNodes'):
-            raise ValueError('建图 launch 含额外进程或嵌套启动，需先人工审查')
-        if function == 'Node':
-            nodes.append(node)
-        values = {k.arg: k.value.value for k in node.keywords
-                  if isinstance(k.value, ast.Constant)}
-        if values.get('package') == 'rviz2' and values.get('executable') == 'rviz2':
-            rviz.append(node)
-        if values.get('package') == 'faster_lio' and values.get('executable') == 'run_mapping_online':
-            mapping.append(node)
-    if len(rviz) != 1 or len(mapping) != 1 or len(nodes) != 2:
-        raise ValueError('原厂 Faster-LIO launch 结构未识别，拒绝猜测修改')
-    start, end = named.source_span(source, rviz[0])
-    raw = source.encode('utf-8')
-    modified = (raw[:start] + b'_console_mapping_without_rviz()' + raw[end:]).decode('utf-8')
-    helper = ('\ndef _console_mapping_without_rviz():\n'
-              '    from launch.actions import GroupAction\n'
-              '    return GroupAction(actions=[])\n')
-    # Check the complete original AST after undoing this single substitution.
-    expected = copy.deepcopy(tree)
-    original = ast.dump(rviz[0])
-    class Replace(ast.NodeTransformer):
-        def visit_Call(self, node):
-            if ast.dump(node) == original:
-                return ast.copy_location(ast.Call(func=ast.Name(id='_console_mapping_without_rviz',
-                    ctx=ast.Load()), args=[], keywords=[]), node)
-            return self.generic_visit(node)
-    expected = Replace().visit(expected)
-    if ast.dump(ast.parse(modified)) != ast.dump(expected):
-        raise ValueError('RViz 以外的原厂建图内容发生变化')
-    compile(modified + helper, '<factory-mapping-headless>', 'exec')
-    return modified + helper
 
 
 def owned_entry_active(entry):
@@ -128,30 +84,19 @@ class MappingService:
             if name == 'lite3' or any(os.path.lexists(self.factory / 'system/map' / (name + '.' + s))
                                       for s in SUFFIXES):
                 raise FileExistsError('地图名已存在或为原厂默认名，请使用新名称')
-            original = self.factory / 'slam/install/faster_lio/share/faster_lio/launch/mapping_c16.launch.py'
-            generated = headless_mapping_launch(original.read_text())
-            job = Path(tempfile.mkdtemp(prefix='factory_console_mapping_', dir=str(self.project / 'results')))
-            (job / 'COLCON_IGNORE').write_text('')
-            (job/'Log').mkdir()
-            (job / 'factory_mapping.launch.py').write_text(generated)
-            from factory_isolated_mapping import isolate_binary, select_executable, NEW_PREFIX
-            original_binary = self.factory/'slam/install/faster_lio/lib/faster_lio/run_mapping_online'
-            private_binary = job/'run_mapping_online'
-            binary_record = isolate_binary(original_binary, private_binary)
-            (job/Path(NEW_PREFIX.decode()).parent).mkdir(parents=True)
-            generated = select_executable(generated, private_binary)
-            (job/'factory_mapping.launch.py').write_text(generated)
-            (job/'binary_isolation.json').write_text(json.dumps(binary_record,indent=2))
-            # Pin all project helpers in this job; factory source/install stay untouched.
             import factory_isolated_mapping as isolation
+            job = Path(tempfile.mkdtemp(prefix='factory_console_mapping_', dir=str(self.project / 'results')))
+            (job/'COLCON_IGNORE').touch()
+            (job/'Log').mkdir()
+            inputs = isolation.prepare(self.factory, job)
             for module, filename in [(named, 'factory_named_maps.py'),(isolation,'factory_isolated_mapping.py')]:
                 source = getattr(module,'__source__',None) or Path(module.__file__).read_text()
                 (job/filename).write_text(source)
             result_file = job/'mapping_result.json'
             runner = job/'run_factory_mapping.py'
             runner.write_text('import signal\nsignal.pthread_sigmask(signal.SIG_UNBLOCK,[signal.SIGINT,signal.SIGTERM])\nfrom factory_isolated_mapping import run_capture\n'
-                + 'run_capture(%r,%r,%r,%r,%r)\n' % (str(self.factory),str(self.project),name,str(job),binary_record))
-            named.write_record(job / 'request.json', {'name': name, 'factory_launch_sha256': named.sha256(original)})
+                + 'run_capture(%r,%r,%r,%r,%r)\n' % (str(self.factory),str(self.project),name,str(job),inputs))
+            named.write_record(job / 'request.json', {'name': name, 'factory_inputs': inputs})
         # The child takes the same session lock for the full mapping lifetime.
         entry = self.jobs.spawn('mapping', ['/usr/bin/python3', str(runner)], job, str(runner))
         entry.update(name=name, result_file=str(result_file), stop_requested=False)
@@ -179,9 +124,9 @@ class MappingService:
             phase = 'saving' if entry.get('stop_requested') else 'mapping'
         else:
             phase = result.get('phase', 'idle')
-            if entry and not result:
+            if entry and phase not in ('saved', 'failed'):
                 phase = 'failed'
-                result['error'] = '建图进程已退出但没有验收结果，请查看日志和原地图恢复记录'
+                result['error'] = '建图进程已退出但未完成校验，请检查本批次 mapping.log 和 output 目录'
         return dict(result, phase=phase, active=active, name=entry.get('name', result.get('name', '')),
                     job=entry.get('job'), artifacts=saved_artifacts(self.project))
 

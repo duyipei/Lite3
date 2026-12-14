@@ -6,6 +6,7 @@ from PyQt5.QtCore import Qt,QPointF,pyqtSignal,QRectF
 from PyQt5.QtGui import QColor,QPen,QPainter,QImage,QTransform,QPolygonF,QFont
 from PyQt5.QtWidgets import QWidget
 from .backend.factory_console_model import pixel_to_world
+from .backend.console_cloud import decode_cloud,MAX_TRACE_POINTS
 
 
 class MapCanvas(QWidget):
@@ -19,6 +20,7 @@ class MapCanvas(QWidget):
         self.context='navigation';self.clouds={};self.history=None;self.history_frame=None
         self.pose=None;self.path=[];self.route=[];self.initial=None;self.target=None
         self.drag=None;self.hover=None;self.allow_nav_cloud=False;self.show_cloud=True
+        self.mapping_trace=None;self.show_mapping_trace=True
         self.message='选择地图，或连接正在运行的原厂建图'
 
     def set_map(self,local_map):
@@ -33,6 +35,11 @@ class MapCanvas(QWidget):
     def fit_map(self):
         if self.context=='mapping' and self.history is not None and len(self.history):
             points=self.history[:,:2];low=np.percentile(points,1,axis=0);high=np.percentile(points,99,axis=0)
+            if self.mapping_trace and self.mapping_trace['frame']==self.history_frame:
+                low=np.minimum(low,self.mapping_trace['points'][:,:2].min(axis=0))
+                high=np.maximum(high,self.mapping_trace['points'][:,:2].max(axis=0))
+        elif self.context=='mapping' and self.mapping_trace:
+            points=self.mapping_trace['points'][:,:2];low=points.min(axis=0);high=points.max(axis=0)
         elif self.local_map:
             d=self.local_map['descriptor'];corners=np.array([pixel_to_world(x,y,d) for x,y in [(0,0),(d['width'],0),(0,d['height']),(d['width'],d['height'])]])
             low=corners.min(axis=0);high=corners.max(axis=0)
@@ -60,7 +67,7 @@ class MapCanvas(QWidget):
         previous=self.clouds.get(kind)
         self.clouds[kind]=(points,time.monotonic(),frame)
         if kind=='mapping':
-            if self.history_frame!=frame or previous is None or time.monotonic()-previous[1]>2:
+            if self.history_frame!=frame or previous is None or (not self.mapping_trace and time.monotonic()-previous[1]>2):
                 self.history=None;self.history_frame=frame
             self.history=points.copy() if self.history is None else np.concatenate([self.history,points])[-32000:]
             if previous is None and self.context=='mapping':self.fit_map()
@@ -70,6 +77,33 @@ class MapCanvas(QWidget):
         self.context=context;self.mode='pan';self.drag=None
         if context=='mapping':self.tilted=True
         self.fit_map();self.update()
+
+    def receive_mapping_trace(self,packet):
+        points=decode_cloud(packet)
+        if not 1<=len(points)<=MAX_TRACE_POINTS:raise ValueError('建图轨迹点数无效')
+        frame=packet['frame'].lstrip('/');session=packet['session_id']
+        pose=packet['pose'];values=[float(pose[k]) for k in ('x','y','z','yaw')]
+        if not frame or not isinstance(session,str) or not np.isfinite(values).all():
+            raise ValueError('建图轨迹信息无效')
+        if not np.allclose(points[-1],values[:3],rtol=0,atol=.001):
+            raise ValueError('建图当前位置与轨迹末点不一致')
+        previous=self.mapping_trace
+        if previous and previous['session_id']==session and packet['stamp_ns']<previous['stamp_ns']:return
+        if previous and previous['session_id']!=session:
+            self.clouds.pop('mapping',None);self.history=None;self.history_frame=None
+        self.mapping_trace=dict(points=points,pose=dict(zip(('x','y','z','yaw'),values)),
+            frame=frame,session_id=session,stamp_ns=packet['stamp_ns'],seen=time.monotonic(),
+            startup_seconds=packet.get('startup_seconds',0.),startup_shift_m=packet.get('startup_shift_m'))
+        if previous is None and self.context=='mapping' and self.history is None:self.fit_map()
+        self.update()
+
+    def mapping_trace_status(self):
+        trace=self.mapping_trace
+        if not trace:return '等待原厂 /path 建图轨迹'
+        cloud=self.clouds.get('mapping')
+        if cloud and cloud[2].lstrip('/')!=trace['frame']:return '轨迹与点云坐标系不一致，已隐藏轨迹'
+        live=time.monotonic()-trace['seen']<2
+        return '建图轨迹 %d 点 · %s · %s'%(len(trace['points']),trace['frame'],'更新中' if live else '已暂停更新')
 
     def paintEvent(self,event):
         p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.fillRect(self.rect(),QColor('#101b27'))
@@ -93,7 +127,8 @@ class MapCanvas(QWidget):
         cloud=self.clouds.get(self.context)
         cloud_live=bool(cloud and time.monotonic()-cloud[1]<2)
         xyz=None
-        if self.show_cloud and cloud_live and (self.context=='mapping' or self.allow_nav_cloud):
+        paused_cloud=bool(self.context=='mapping' and cloud and not cloud_live and self.history is not None)
+        if self.show_cloud and (cloud_live or paused_cloud) and (self.context=='mapping' or self.allow_nav_cloud):
             xyz=self.history if self.context=='mapping' else cloud[0]
             if xyz is not None and len(xyz):
                 projected=self.project(xyz)
@@ -104,6 +139,14 @@ class MapCanvas(QWidget):
                     p.setPen(QPen(QColor(color),2))
                     subset=projected[bins==group]
                     if len(subset):p.drawPoints(QPolygonF([QPointF(x,y) for x,y in subset]))
+        if self.context=='mapping' and self.show_mapping_trace and self.mapping_trace:
+            trace=self.mapping_trace
+            if not cloud or cloud[2].lstrip('/')==trace['frame']:
+                self.polyline(p,trace['points'],'#101b27',5)
+                self.polyline(p,trace['points'],'#ffcf70',2.5)
+                x,y,z=map(float,trace['points'][0])
+                self.marker(p,dict(x=x,y=y,z=z,yaw=0),'#ffcf70','起',heading=False)
+                self.robot(p,trace['pose'])
         if self.context=='navigation':
             if self.initial:self.marker(p,self.initial,'#64c7ff','H')
             if self.target:self.marker(p,self.target,'#f6ba63','G')
@@ -115,8 +158,11 @@ class MapCanvas(QWidget):
         p.drawText(20,30,'原厂建图 · XYZ 点云' if self.context=='mapping' else '导航地图 · map')
         if cloud_live and (self.context=='mapping' or self.allow_nav_cloud):
             detail='%s  ·  本帧 %s 点  ·  显示 %s 点'%(cloud[2],cloud[0].shape[0],len(xyz) if xyz is not None else 0)
+        elif paused_cloud:detail='历史点云 · 已暂停更新'
         else:detail='等待原厂点云' if self.context=='mapping' else ('设置初始位姿后显示定位点云' if not self.allow_nav_cloud else '等待有效 TF 与新鲜点云')
         p.drawText(20,51,detail)
+        if self.context=='mapping' and self.show_mapping_trace:
+            p.setPen(QColor('#ffcf70'));p.drawText(20,72,self.mapping_trace_status())
         p.setPen(QPen(QColor('#97adba'),2));bar=max(30,min(150,int(self.scale*step)))
         p.drawLine(22,self.height()-30,22+bar,self.height()-30)
         p.drawText(22,self.height()-39,'%.2g m'%(bar/self.scale))
@@ -129,18 +175,21 @@ class MapCanvas(QWidget):
         p.setPen(QPen(QColor(color),width,Qt.DashLine if dashed else Qt.SolidLine))
         p.drawPolyline(QPolygonF([QPointF(x,y) for x,y in self.project(points)]))
 
-    def marker(self,p,point,color,label):
-        pos=self.project([point['x'],point['y']])[0];a=QPointF(*pos)
+    def marker(self,p,point,color,label,heading=True):
+        z=point.get('z',0.)
+        pos=self.project([point['x'],point['y'],z])[0];a=QPointF(*pos)
         p.setPen(QPen(QColor(color),2));p.setBrush(QColor('#142735'));p.drawEllipse(a,10,10)
         p.setPen(QColor(color));p.drawText(QRectF(pos[0]-10,pos[1]-10,20,20),Qt.AlignCenter,label)
-        end=self.project([point['x']+.5*math.cos(point['yaw']),point['y']+.5*math.sin(point['yaw'])])[0]
-        p.drawLine(a,QPointF(*end))
+        if heading:
+            end=self.project([point['x']+.5*math.cos(point['yaw']),point['y']+.5*math.sin(point['yaw']),z])[0]
+            p.drawLine(a,QPointF(*end))
 
     def robot(self,p,pose):
         x,y,yaw=pose['x'],pose['y'],pose['yaw']
         v=np.array([[.35,0],[-.23,.2],[-.12,0],[-.23,-.2]])
         rot=np.array([[math.cos(yaw),-math.sin(yaw)],[math.sin(yaw),math.cos(yaw)]])
-        vertices=self.project(v@rot.T+[x,y])
+        xy=v@rot.T+[x,y]
+        vertices=self.project(np.column_stack([xy,np.full(len(xy),pose.get('z',0.))]))
         p.setBrush(QColor('#3ee0bd'));p.setPen(QPen(QColor('#b5ffed'),1.5))
         p.drawPolygon(QPolygonF([QPointF(*a) for a in vertices]))
 

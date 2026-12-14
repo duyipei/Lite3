@@ -24,8 +24,9 @@ FACTORY_HASHES = {
     'Constants.py': 'edc385b681f9e3c8574401ba0a4693142e1553502475ac2ae01c54e1f25be550',
 }
 READ_ONLY = {'select_map', 'ping', 'refresh_mapping', 'verify_map'}
-COMMANDS = READ_ONLY | {'initialpose', 'goal', 'start_task', 'cancel', 'stop_navigation', 'prepare_navigation','start_mapping','stop_mapping'}
-FRESH_COMMANDS = {'initialpose', 'goal', 'start_task', 'prepare_navigation','start_mapping'}
+COMMANDS = READ_ONLY | {'initialpose', 'goal', 'start_task', 'cancel', 'stop_navigation', 'prepare_navigation','start_mapping','stop_mapping',
+                        'manual_enable','manual_drive','manual_disable'}
+FRESH_COMMANDS = {'initialpose', 'goal', 'start_task', 'prepare_navigation','start_mapping','manual_enable'}
 CLIENT_PING_INTERVAL = 2.0
 CLIENT_LEASE_SECONDS = 10.0
 
@@ -252,12 +253,14 @@ def bootstrap_command(scripts, robot):
     """Load only project-side adapters into RAM; never overwrite factory files."""
     validate_robot(robot)
     modules = ['factory_rviz_state', 'factory_named_maps', 'factory_console_model',
-               'factory_isolated_mapping','console_readiness','console_factory_jobs','factory_console_map_service', 'console_cloud', 'console_runtime', 'factory_console_agent']
+               'factory_isolated_mapping','console_readiness','console_factory_jobs','factory_console_map_service', 'console_cloud', 'console_runtime', 'console_manual','factory_console_agent']
     packed = {name: (Path(scripts)/(name+'.py')).read_text() for name in modules}
     payload = base64.b64encode(zlib.compress(json.dumps(packed).encode())).decode()
-    code = ("import base64,json,zlib,types,sys;"
+    code = ("import base64,json,zlib,types,sys,os;"
+            "os.environ['_LITE3_FACTORY_THREAD_ENV']=json.dumps({k:os.environ.get(k) for k in ['OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']});"
+            "os.environ.update({k:'1' for k in ['OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']});"
             "sources=json.loads(zlib.decompress(base64.b64decode(%r)));" % payload
-            + "\nfor name in ['factory_rviz_state','factory_named_maps','factory_console_model','factory_isolated_mapping','console_readiness','console_factory_jobs','factory_console_map_service','console_cloud','console_runtime']:\n"
+            + "\nfor name in ['factory_rviz_state','factory_named_maps','factory_console_model','factory_isolated_mapping','console_readiness','console_factory_jobs','factory_console_map_service','console_cloud','console_runtime','console_manual']:\n"
               " m=types.ModuleType(name);m.__file__='/home/ysc/lite3_patrol_project/console_v2/in_memory/'+name+'.py';"
               "m.__source__=sources[name];"
               "sys.modules[name]=m;exec(compile(sources[name],m.__file__,'exec'),m.__dict__)\n"

@@ -7,16 +7,22 @@ confidence_threshold: 0.25
 nms_iou_threshold: 0.45
 max_detections: 300
 classes: all
-inference_fps: 20
+inference_fps: 30
 warmup_iterations: 10
-max_frame_age_seconds: 0.5
+max_frame_age_seconds: 0.1
+max_result_age_seconds: 0.3
+decoder_threads: 2
+encode_raw_preview: false
 camera_open_timeout_ms: 5000
 camera_read_timeout_ms: 2000
 camera_reconnect_seconds: 2
-jpeg_quality: 80
+jpeg_quality: 70
 preview_width: 640
 http_host: 127.0.0.1
 http_port: 8765
 ros_enabled: true
 frame_id: lite3_wide_camera_uncalibrated
 log_every_seconds: 5
+
+camera_backend: gstreamer_nvdec
+cuda_preprocess: true

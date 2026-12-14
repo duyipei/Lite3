@@ -7,7 +7,7 @@ import numpy as np
 
 
 class TensorRTModel:
-    def __init__(self, engine_path, warmup=10):
+    def __init__(self, engine_path, warmup=10, cuda_preprocess=False):
         # Importing this module on the development VM does not require CUDA.
         import tensorrt as trt
         import pycuda.driver as cuda
@@ -21,6 +21,7 @@ class TensorRTModel:
         self.closed = False
         self.resources_released = False
         self.pushed = False
+        self.cuda_preprocess=False;self.cuda_letterbox=None;self.prepared=False
         self.logger = trt.Logger(trt.Logger.WARNING)
         try:
             cuda.init()
@@ -70,6 +71,12 @@ class TensorRTModel:
             sample = np.full(self.input_shape, .5, np.float32)
             for _ in range(warmup):
                 self.infer(sample)
+            if cuda_preprocess:
+                from cuda_preprocess import CudaLetterbox
+                self.cuda_letterbox=CudaLetterbox(cuda,Path(engine_path).parent.parent/'results/cuda_preprocess_cache')
+                self.cuda_preprocess=True
+                for _ in range(2):
+                    self.prepare_bgr(np.zeros((640,640,3),np.uint8));self.infer_prepared()
         except BaseException:
             self.close()
             raise
@@ -88,13 +95,29 @@ class TensorRTModel:
         inp, out = self.buffers[self.input_index], self.buffers[self.output_index]
         np.copyto(inp['host'], tensor.reshape(-1))
         self.cuda.memcpy_htod_async(inp['device'], inp['host'], self.stream)
+        self.prepared=False
+        return self.infer_prepared()
+
+    def prepare_bgr(self,image):
+        self._check_thread()
+        if self.closed or not self.cuda_preprocess:raise RuntimeError('CUDA preprocessing is not enabled')
+        transform=self.cuda_letterbox.prepare(image,self.buffers[self.input_index]['device'],self.stream)
+        self.prepared=True
+        return transform
+
+    def infer_prepared(self):
+        self._check_thread()
+        if self.closed:raise RuntimeError('Model is closed')
+        out=self.buffers[self.output_index]
         self.begin.record(self.stream)
         if not self.context.execute_async_v2(bindings=self.bindings, stream_handle=self.stream.handle):
             raise RuntimeError('TensorRT execute_async_v2 failed')
         self.end.record(self.stream)
         self.cuda.memcpy_dtoh_async(out['host'], out['device'], self.stream)
         self.stream.synchronize()
-        return out['host'].reshape(out['shape']), dict(gpu_ms=float(self.begin.time_till(self.end)))
+        timing=dict(gpu_ms=float(self.begin.time_till(self.end)))
+        if self.prepared:timing['gpu_preprocess_ms']=float(self.cuda_letterbox.begin.time_till(self.cuda_letterbox.end))
+        return out['host'].reshape(out['shape']),timing
 
     def close(self):
         self._check_thread()
@@ -108,6 +131,7 @@ class TensorRTModel:
         finally:
             try:
                 self.context = None
+                if self.cuda_letterbox is not None:self.cuda_letterbox.close();self.cuda_letterbox=None
                 for buf in self.buffers:
                     if buf['device'] is not None:
                         buf['device'].free()

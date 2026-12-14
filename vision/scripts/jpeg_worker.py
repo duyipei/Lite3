@@ -17,6 +17,9 @@ class LatestJpegWorker:
         self.encoded=self.dropped=self.stale=self.errors=self.consecutive_errors=0
         self.error='';self.first=self.last=None
         self.sums={};self.samples={}
+        self.recent=deque(maxlen=120)
+        self.percentile_ns=0;self.percentiles={'p95_ms':{},'p99_ms':{}}
+        self.mode='http'
         self.thread=threading.Thread(target=self._run,name='latest-jpeg-encoder',daemon=True)
         self.thread.start()
 
@@ -39,39 +42,49 @@ class LatestJpegWorker:
                 if self.stopping:return
                 job,self.pending=self.pending,None
             frame,detections,timing,fps,run_id,started=job
-            if time.monotonic()-frame.received_monotonic>self.config['max_frame_age_seconds']:
+            if time.monotonic_ns()/1e9-frame.received_monotonic>self.config.get('max_result_age_seconds',.3):
                 with self.condition:self.stale+=1
                 continue
             try:
-                begin=time.perf_counter()
-                annotated=annotate(frame.image,detections,fps,timing,int(self.config['preview_width']))
-                ok,data=cv2.imencode('.jpg',annotated,[cv2.IMWRITE_JPEG_QUALITY,int(self.config['jpeg_quality'])])
-                if not ok:raise RuntimeError('JPEG encoding failed')
-                jpeg=data.tobytes()
-                raw=frame.image
-                if raw.shape[1]>int(self.config['preview_width']):
-                    raw=cv2.resize(raw,(annotated.shape[1],annotated.shape[0]))
-                ok,raw_data=cv2.imencode('.jpg',raw,[cv2.IMWRITE_JPEG_QUALITY,int(self.config['jpeg_quality'])])
-                if not ok:raise RuntimeError('Raw JPEG encoding failed')
-                raw_jpeg=raw_data.tobytes();now=time.monotonic()
-                timing.update(render_encode_ms=(time.perf_counter()-begin)*1000,
-                    pipeline_ms=(time.perf_counter()-started)*1000,
+                mode=timing.pop('_mode',self.mode);begin=time.monotonic_ns()
+                if mode=='raw':
+                    raw=frame.image;scale=min(1.,int(self.config['preview_width'])/max(raw.shape[:2]))
+                    annotated=cv2.resize(raw,(round(raw.shape[1]*scale),round(raw.shape[0]*scale))) if scale<1 else raw
+                else:annotated=annotate(frame.image,detections,fps,timing,int(self.config['preview_width']))
+                drawn=time.monotonic_ns();jpeg=b'';raw_jpeg=None
+                if mode!='draw':
+                    ok,data=cv2.imencode('.jpg',annotated,[cv2.IMWRITE_JPEG_QUALITY,int(self.config['jpeg_quality'])])
+                    if not ok:raise RuntimeError('JPEG encoding failed')
+                    jpeg=data.tobytes()
+                    if self.config.get('encode_raw_preview',False):
+                        raw=frame.image
+                        if raw.shape[:2]!=annotated.shape[:2]:raw=cv2.resize(raw,(annotated.shape[1],annotated.shape[0]))
+                        ok,raw_data=cv2.imencode('.jpg',raw,[cv2.IMWRITE_JPEG_QUALITY,int(self.config['jpeg_quality'])])
+                        if not ok:raise RuntimeError('Raw JPEG encoding failed')
+                        raw_jpeg=raw_data.tobytes()
+                encoded=time.monotonic_ns();now=encoded/1e9
+                timing.update(draw_ms=(drawn-begin)/1e6,encode_ms=(encoded-drawn)/1e6,
+                    render_encode_ms=(encoded-begin)/1e6,
+                    pipeline_ms=(now-started)*1000,
                     receive_to_result_ms=(now-frame.received_monotonic)*1000)
                 result=dict(sequence=frame.sequence,run_id=run_id,timestamp_ns=frame.timestamp_ns,
                     timestamp_kind='rtsp_decode_receive_time_not_exposure',camera_id=self.config['camera_id'],
                     frame_id=self.config['frame_id'],width=frame.image.shape[1],height=frame.image.shape[0],
                     annotated_width=annotated.shape[1],annotated_height=annotated.shape[0],fps=fps,
-                    detections=detections,timings=timing)
+                    detections=detections,timings=timing,source_pts_ms=frame.source_pts_ms,
+                    receive_monotonic_ns=frame.received_monotonic_ns or int(frame.received_monotonic*1e9),
+                    encoded_monotonic_ns=encoded,encoded_wall_ns=time.time_ns(),mode=mode)
                 with self.condition:
                     if self.stopping:return
-                    if now-frame.received_monotonic>self.config['max_frame_age_seconds']:
+                    if now-frame.received_monotonic>self.config.get('max_result_age_seconds',.3):
                         self.stale+=1;continue
                     self.encoded+=1;self.first=self.first or now;self.last=now
-                    for key in ('render_encode_ms','pipeline_ms','receive_to_result_ms'):
+                    self.recent.append(encoded)
+                    for key in ('draw_ms','encode_ms','render_encode_ms','pipeline_ms','receive_to_result_ms'):
                         self.sums[key]=self.sums.get(key,0)+timing[key]
                         self.samples.setdefault(key,deque(maxlen=10000)).append(timing[key])
                     self.consecutive_errors=0;self.error=''
-                    self.store.update(jpeg,result,frame.received_monotonic,raw_jpeg=raw_jpeg)
+                    if jpeg:self.store.update(jpeg,result,frame.received_monotonic,raw_jpeg=raw_jpeg)
                     self.ready=(result,jpeg)
             except Exception as error:
                 with self.condition:
@@ -80,12 +93,17 @@ class LatestJpegWorker:
 
     def status(self):
         with self.condition:
-            return dict(encoded_frames=self.encoded,dropped_pending_frames=self.dropped,stale_frames=self.stale,
+            summary=dict(encoded_frames=self.encoded,dropped_pending_frames=self.dropped,stale_frames=self.stale,
                 errors=self.errors,consecutive_errors=self.consecutive_errors,error=self.error,
-                output_fps=(self.encoded-1)/(self.last-self.first) if self.encoded>1 else 0.,
+                output_fps=(len(self.recent)-1)*1e9/(self.recent[-1]-self.recent[0]) if len(self.recent)>1 else 0.,
                 means_ms={k:v/self.encoded for k,v in self.sums.items()} if self.encoded else {},
-                p95_ms={k:float(np.percentile(v,95)) for k,v in self.samples.items()},
                 percentile_sample_count=min(self.encoded,10000))
+            sample={k:tuple(v) for k,v in self.samples.items()} if time.monotonic_ns()-self.percentile_ns>5_000_000_000 else None
+        # Percentiles must not hold the pending-frame lock or delay publication.
+        if sample is not None:
+            self.percentiles={key:{k:float(np.percentile(v,q)) for k,v in sample.items()} for key,q in [('p95_ms',95),('p99_ms',99)]}
+            self.percentile_ns=time.monotonic_ns()
+        summary.update(self.percentiles);return summary
 
     def close(self):
         with self.condition:self.stopping=True;self.pending=None;self.condition.notify_all()

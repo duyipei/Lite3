@@ -52,6 +52,28 @@ def preprocess(image, size=640, encoding='bgr8'):
     return tensor, Letterbox(w, h, r, left, top)
 
 
+class ReusedPreprocessor:
+    """Same letterbox math; reuse padding and write RGB planes without transposing."""
+    def __init__(self):self.key=None;self.tensor=self.resized=self.transform=None
+
+    def __call__(self,image,size=640):
+        if not isinstance(image,np.ndarray) or image.dtype!=np.uint8 or image.ndim!=3 or image.shape[2]!=3 or min(image.shape[:2])<1:
+            raise ValueError('Expected a nonempty uint8 BGR image')
+        h,w=image.shape[:2];key=(h,w,size)
+        if key!=self.key:
+            r=min(size/h,size/w);rw,rh=round(w*r),round(h*r)
+            left=round((size-rw)/2-.1);top=round((size-rh)/2-.1)
+            self.tensor=np.full((1,3,size,size),np.float32(114)/np.float32(255),np.float32)
+            self.resized=np.empty((rh,rw,3),np.uint8);self.transform=Letterbox(w,h,r,left,top);self.key=key
+        target=self.resized
+        if target.shape[:2]==image.shape[:2]:target=image
+        else:cv2.resize(image,(target.shape[1],target.shape[0]),dst=target,interpolation=cv2.INTER_LINEAR)
+        t=self.transform;rh,rw=target.shape[:2]
+        for channel in range(3):
+            np.divide(target[:,:,2-channel],np.float32(255),out=self.tensor[0,channel,t.top:t.top+rh,t.left:t.left+rw],dtype=np.float32)
+        return self.tensor,self.transform
+
+
 def box_iou_one(box, boxes):
     wh = np.maximum(0, np.minimum(box[2:], boxes[:, 2:]) - np.maximum(box[:2], boxes[:, :2]))
     inter = wh[:, 0] * wh[:, 1]
@@ -106,16 +128,21 @@ def postprocess(output, transform, confidence=.25, iou=.45, max_detections=300):
 
 
 def detect(model, image, confidence=.25, iou=.45, max_detections=300):
-    start = time.perf_counter()
-    tensor, transform = preprocess(image, model.input_shape[-1])
-    pre_done = time.perf_counter()
-    output, inference = model.infer(tensor)
-    infer_done = time.perf_counter()
+    start = time.monotonic_ns()
+    if getattr(model,'cuda_preprocess',False):
+        transform=model.prepare_bgr(image)
+    else:
+        if not hasattr(model,'preprocessor'):model.preprocessor=ReusedPreprocessor()
+        tensor, transform = model.preprocessor(image, model.input_shape[-1])
+    pre_done = time.monotonic_ns()
+    output, inference = model.infer_prepared() if getattr(model,'cuda_preprocess',False) else model.infer(tensor)
+    infer_done = time.monotonic_ns()
     detections = postprocess(output, transform, confidence, iou, max_detections)
-    end = time.perf_counter()
-    return detections, dict(preprocess_ms=(pre_done-start)*1000,
-        gpu_ms=inference['gpu_ms'], transfer_inference_ms=(infer_done-pre_done)*1000,
-        postprocess_ms=(end-infer_done)*1000, detection_ms=(end-start)*1000)
+    end = time.monotonic_ns()
+    return detections, dict(preprocess_ms=(pre_done-start)/1e6,
+        **({'gpu_preprocess_ms':inference['gpu_preprocess_ms']} if 'gpu_preprocess_ms' in inference else {}),
+        gpu_ms=inference['gpu_ms'], transfer_inference_ms=(infer_done-pre_done)/1e6,
+        postprocess_ms=(end-infer_done)/1e6, detection_ms=(end-start)/1e6)
 
 
 def annotate(image, detections, fps, timings, preview_width=None):

@@ -19,10 +19,12 @@ import factory_named_maps as named
 from console_readiness import LocalizationEvidence,sensor_stamp_fresh
 from console_factory_jobs import ensure_lidar, prepare_navigation
 from factory_console_map_service import MappingService, require_idle as mapping_idle
+from console_manual import ManualSupervisor,ManualWorker
 
 PROJECT = Path('/home/ysc/lite3_patrol_project/console_v2')
 LEGACY_PROJECT = Path('/home/ysc/lite3_patrol_project')
 FACTORY = Path('/home/ysc/lite_cog_ros2')
+READ_ONLY_MANUAL={'ping','cancel','select_map','verify_map','refresh_mapping','manual_drive','manual_disable'}
 
 
 def factory_process_status(factory=FACTORY, programs=None):
@@ -73,6 +75,7 @@ class Jobs:
             return False
 
     def spawn(self, kind, command, job, marker):
+        from console_runtime import factory_child_environment
         if self.active(kind):
             raise RuntimeError('本界面已启动此组件，请勿重复启动')
         log = (Path(job)/(kind+'.log')).open('ab', buffering=0)
@@ -80,7 +83,7 @@ class Jobs:
             launcher=['/usr/bin/python3','-c','import os,signal,sys;signal.pthread_sigmask(signal.SIG_UNBLOCK,[signal.SIGINT,signal.SIGTERM]);os.execvpe(sys.argv[1],sys.argv[1:],os.environ)']
             child = subprocess.Popen(launcher+command, stdout=log, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, start_new_session=True,
-                                     env=dict(os.environ, ROS_LOG_DIR=str(Path(job)/'ros_logs')))
+                                     env=factory_child_environment(ROS_LOG_DIR=str(Path(job)/'ros_logs')))
         finally:
             log.close()
         self.records[kind] = {'pid': child.pid, 'start': process_start(child.pid),
@@ -103,7 +106,7 @@ def run():
     from nav2_msgs.action import NavigateToPose
     from sensor_msgs.msg import BatteryState, PointCloud2, Imu
     from nav_msgs.msg import OccupancyGrid, Path as NavPath
-    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
     from tf2_msgs.msg import TFMessage
     from action_msgs.srv import CancelGoal
     from action_msgs.msg import GoalStatusArray
@@ -141,8 +144,8 @@ def run():
     cloud_seen = {}
     cloud_status = {}
     from tf2_ros import Buffer, TransformListener
-    from console_cloud import sample_xyz, transform_xyz, encode_cloud
-    from console_runtime import request_navigation_stop,launch_candidates
+    from console_cloud import sample_xyz, transform_xyz, encode_cloud,mapping_trace_packet
+    from console_runtime import request_navigation_stop,launch_candidates,navigation_observation
     tf_buffer = Buffer()
     tf_listener = TransformListener(tf_buffer, node)
     actual_map, pose = [None], [None]
@@ -155,12 +158,20 @@ def run():
     initial_pub = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
     goal_handle, goal_pending, goal_summary = [None], [False], [None]
     remote_goals = [False]
+    goal_generation = [0]
+    navigation_runtime = [{'idle':False,'components':[],'launches':[],'owned':False}]
+    navigation_stop = [{'phase':'idle'}]
+    cancel_requests = {}
     seen_requests = []
     cancel_waiting = [False]
+    zero_pub=[None]
+    def emergency_manual_zero():
+        if zero_pub[0] is not None:zero_pub[0].publish(Twist())
+    manual = ManualSupervisor(emergency_zero=emergency_manual_zero,log_dir=PROJECT/'results/manual_control_logs')
     paths = [[]]
     localization=LocalizationEvidence()
     lifecycle_clients={k:node.create_client(GetState,'/'+k+'/get_state') for k in ('map_server','controller_server','planner_server','bt_navigator')}
-    lifecycle_states={}; lifecycle_pending={}; lifecycle_last={}
+    lifecycle_states={}; lifecycle_pending={}; lifecycle_last={}; lifecycle_seen={}
     map_parameter=node.create_client(GetParameters,'/global_map_server/get_parameters');map_parameter_pending=[None];runtime_pcd=[''];map_parameter_last=[0.]
     time_sync = [False]
     factory_runtime = [False, '尚未核对原厂运行路径']
@@ -183,7 +194,11 @@ def run():
                 if not data:
                     break
                 for command in decoder.feed(data):
-                    incoming.put_nowait(command)
+                    if command.get('op') in ('manual_drive','manual_disable'):
+                        manual_worker.submit(command)
+                    else:
+                        if command.get('op')=='manual_enable':command['_manual_generation']=manual.ticket()
+                        incoming.put_nowait(command)
         except Exception as error:
             print('CONSOLE_INPUT '+str(error), file=sys.stderr, flush=True)
         finally:
@@ -218,6 +233,7 @@ def run():
         actual_map[0] = {'descriptor': descriptor, 'data': message.data}
 
     def tf_received(message):
+        if navigation_runtime[0]['idle']:return
         for t in message.transforms:
             if t.header.frame_id.lstrip('/') == 'map' and t.child_frame_id.lstrip('/') == 'base_link':
                 q, p = t.transform.rotation, t.transform.translation
@@ -241,9 +257,13 @@ def run():
         battery[0], battery_seen[0] = battery_percent(message), time.monotonic()
 
     def status_received(message):
+        if navigation_runtime[0]['idle']:
+            remote_goals[0]=False
+            return
         remote_goals[0] = any(s.status in (1, 2, 3) for s in message.status_list)
 
     def path_received(message):
+        if navigation_runtime[0]['idle']:return
         step = max(1, math.ceil(len(message.poses)/1000))
         paths[0] = [[p.pose.position.x, p.pose.position.y] for p in message.poses[::step]]
 
@@ -263,7 +283,7 @@ def run():
     node.create_subscription(Imu, '/imu/data', lambda m: sensor_received('imu', m), input_qos)
     def display_cloud(message, kind, topic):
         now = time.monotonic()
-        if now-cloud_seen.get(kind,0) < .2:
+        if now-cloud_seen.get(kind,0) < .4:
             return
         cloud_seen[kind] = now
         try:
@@ -275,7 +295,7 @@ def run():
             stamp = message.header.stamp.sec*1000000000+message.header.stamp.nanosec
             if not sensor_stamp_fresh(stamp,sensor_stamp['lidar'],sensor_seen['lidar'],now):
                 raise ValueError('点云与新鲜雷达时间基准不匹配或数据已过期')
-            xyz = sample_xyz(message)
+            xyz = sample_xyz(message,limit=4000)
             if target != frame:
                 trans = tf_buffer.lookup_transform(target,frame,rclpy.time.Time.from_msg(message.header.stamp))
                 xyz = transform_xyz(xyz,trans.transform)
@@ -290,6 +310,20 @@ def run():
         lambda m:display_cloud(m,'navigation','/aligned_points'),input_qos)
     node.create_subscription(PointCloud2,'/cloud_registered',
         lambda m:display_cloud(m,'mapping','/cloud_registered'),input_qos)
+    trace_seen=[-1e9]
+    def mapping_path_received(message):
+        now=time.monotonic()
+        if now-trace_seen[0]<.4:return
+        trace_seen[0]=now
+        try:
+            packet=mapping_trace_packet(message)
+            if not sensor_stamp_fresh(packet['stamp_ns'],sensor_stamp['lidar'],sensor_seen['lidar'],now):
+                raise ValueError('建图轨迹与新鲜雷达时间基准不匹配或数据已过期')
+            emit(packet,key='mapping_trace')
+            cloud_status['mapping_trace']={'ok':True,'frame':packet['frame'],'topic':'/path'}
+        except Exception as error:
+            cloud_status['mapping_trace']={'ok':False,'message':str(error)}
+    node.create_subscription(NavPath,'/path',mapping_path_received,input_qos)
     node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status', status_received,
         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
@@ -328,11 +362,16 @@ def run():
         return job
 
     def cancel_now(command):
+        if navigation_runtime[0]['idle']:
+            reply(command,True,'已确认导航进程退出，无需重复取消')
+            return
         if not cancel_client.service_is_ready():
             reply(command, False, '原厂取消接口不可用；请使用遥控器确认停止')
             return
         future = cancel_client.call_async(CancelGoal.Request())  # Official all-current-goals cancellation.
+        cancel_requests[command['id']] = (command,future,time.monotonic())
         def done(value):
+            if cancel_requests.pop(command['id'],None) is None:return
             try:
                 response = value.result()
                 reply(command, response.return_code == 0,
@@ -346,6 +385,42 @@ def run():
         return any(int(p.name) != own and any(Path(a).name == 'Task.py' for a in read_args(p))
                    for p in Path('/proc').iterdir() if p.name.isdigit())
 
+    def other_velocity_publishers():
+        return [info.node_name for topic in ('/cmd_vel','/cmd_vel_corrected')
+                for info in node.get_publishers_info_by_topic(topic)
+                if info.node_name not in ('lite3_ui_manual_guard',node.get_name())]
+
+    def handle_manual(command):
+        # This path never waits for the ROS executor's filesystem/DBus scans.
+        ident=command.get('id')
+        if (command.get('epoch')!=epoch or stopping.is_set() or not isinstance(ident,str)
+                or not ident or len(ident)>64):raise ValueError('手动指令会话或请求编号无效')
+        if command['op']=='manual_disable':
+            reason=command.get('release_reason','已释放人工接管')
+            if not isinstance(reason,str) or len(reason)>120:reason='已释放人工接管'
+            manual.stop(reason);reply(command,True,'已请求归零并释放人工接管');return
+        if other_velocity_publishers():
+            manual.stop('检测到其他速度发布者，手动控制已停止');raise ValueError(manual.reason)
+        try:manual.drive(command)
+        except ValueError:
+            manual.stop('手动指令过期或无效，已停止');raise
+
+    def require_manual():
+        # Takeover ends the navigation launch through the existing cancellation
+        # flow. No new mux, bypass UDP sender or changes to factory nodes.
+        if not navigation_observation(jobs.active('navigation'))['idle']:
+            raise ValueError('原厂导航或巡航仍在运行，请等待取消及进程退出')
+        if jobs.active('mapping'):raise ValueError('建图中不启用键盘接管')
+        others=other_velocity_publishers()
+        if others:raise ValueError('仍检测到速度发布者：'+', '.join(sorted(set(others))))
+        subscriptions=node.get_subscriptions_info_by_topic('/cmd_vel')
+        if not any(i.node_name=='motion_sender' and i.topic_type=='geometry_msgs/msg/Twist' for i in subscriptions):
+            raise ValueError('原厂 motion_sender /cmd_vel 接口尚不可用')
+        motion=[args for p in Path('/proc').iterdir() if p.name.isdigit()
+                for args in [read_args(p)] if args and Path(args[0]).name=='jetson2motion'
+                and args[0].startswith(str(FACTORY/'transfer/install')+'/')]
+        if len(motion)!=1:raise ValueError('无法确认唯一原厂运动接口进程')
+
     def handle(command):
         operation = command.get('op')
         if operation not in COMMANDS or command.get('epoch') != epoch:
@@ -358,7 +433,20 @@ def run():
         seen_requests.append(ident)
         del seen_requests[:-128]
         client_lease.received(heartbeat=operation == 'ping' and command.get('keepalive') is True)
-        if operation == 'ping':
+        if manual.busy and operation not in READ_ONLY_MANUAL:
+            raise ValueError('人工接管尚未释放，请先退出手动控制')
+        if navigation_stop[0]['phase']=='stopping' and operation not in ('ping','cancel','stop_navigation','refresh_mapping','verify_map','select_map'):
+            raise ValueError('原厂导航正在退出，请等待进程确认后再操作')
+        if operation == 'manual_enable':
+            if command.get('operator_confirmed') is not True:raise ValueError('请先现场确认净空和遥控器控制模式')
+            require_manual()
+            if zero_pub[0] is None:zero_pub[0]=node.create_publisher(Twist,'/cmd_vel',input_qos)
+            manual.start(ticket=command.get('_manual_generation'));reply(command,True,'等待独立手动控制看门狗就绪')
+        elif operation == 'manual_drive':
+            handle_manual(command)
+        elif operation == 'manual_disable':
+            handle_manual(command)
+        elif operation == 'ping':
             reply(command, True, '连接正常')
         elif operation == 'select_map':
             if verification_busy[0]:
@@ -414,6 +502,7 @@ def run():
                     verification_busy[0] = False
             threading.Thread(target=verify,daemon=True).start()
         elif operation == 'prepare_navigation':
+            if navigation_stop[0]['phase']=='stopping':raise ValueError('正在等待原厂导航进程退出，请勿重复加载')
             if not files_verified[0]:raise ValueError('请先核验所选地图三件套')
             if jobs.active('mapping') or jobs.active('task') or remote_goals[0] or goal_pending[0]:raise ValueError('请先结束建图或当前任务')
             if factory_runtime[0]:
@@ -423,6 +512,8 @@ def run():
                 named.require_idle()
                 ensure_lidar(FACTORY,PROJECT,jobs,[read_args(p) for p in Path('/proc').iterdir() if p.name.isdigit()])
                 entry=prepare_navigation(FACTORY,PROJECT,jobs,selected['name'])
+                navigation_runtime[0]['idle']=False
+                navigation_stop[0]={'phase':'idle'}
                 reply(command,True,'已请求加载所选地图与原厂定位导航；不下发导航目标',job=entry)
         elif operation == 'start_mapping':
             if remote_goals[0] or goal_pending[0] or jobs.active('task') or factory_runtime[0]:raise ValueError('请先结束当前导航进程，再开始建图')
@@ -431,7 +522,7 @@ def run():
             if not (time.monotonic()-sensor_seen['lidar']<2 and time.monotonic()-sensor_seen['imu']<1):
                 raise ValueError('已准备原厂传感器；等待雷达与 IMU 数据就绪后，再次点击开始建图')
             entry=mapping.start(command['name'],command.get('operator_confirmed'),time_sync[0],True,True)
-            reply(command,True,'原厂 Faster-LIO 已启动；输出保存在独立目录',job=entry)
+            reply(command,True,'正在准备原厂建图，请保持静止，等待点云和轨迹检查',job=entry)
         elif operation == 'stop_mapping':
             reply(command,True,'正在正常退出 Faster-LIO 并保存 PCD；请等待完成',mapping=mapping.stop())
         elif operation == 'initialpose':
@@ -458,13 +549,17 @@ def run():
             goal.pose.pose.position.x, goal.pose.pose.position.y = p['x'], p['y']
             goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(p['yaw']/2), math.cos(p['yaw']/2)
             goal_pending[0] = True
+            goal_generation[0]+=1
+            generation=goal_generation[0]
             goal_summary[0] = {'state': '等待原厂接受'}
             def feedback(value):
+                if generation!=goal_generation[0]:return
                 distance = getattr(value.feedback, 'distance_remaining', None)
                 if distance is not None and math.isfinite(distance):
                     goal_summary[0] = {'state': '执行中', 'distance_remaining': float(distance)}
             future = action_client.send_goal_async(goal, feedback_callback=feedback)
             def accepted(value):
+                if generation!=goal_generation[0]:return
                 try:
                     handle = value.result()
                     if not handle.accepted:
@@ -477,6 +572,7 @@ def run():
                     reply(command, True, '原厂接受目标')
                     result = handle.get_result_async()
                     def finished(value):
+                        if generation!=goal_generation[0]:return
                         goal_pending[0], goal_handle[0] = False, None
                         try:
                             status = value.result().status
@@ -511,6 +607,7 @@ def run():
             goal_summary[0] = {'state': '原厂巡航已请求'}
             reply(command, True, '已请求启动原厂 Task：从最近点开始持续循环，请核对运行状态和机载日志', job=entry)
         elif operation == 'cancel':
+            if manual.busy:manual.stop('取消人工接管，已请求归零')
             if external_task_running():
                 raise ValueError('发现其他终端启动的原厂 Task；请先在原终端正常退出，未取消或接管其进程')
             jobs.stop('task')
@@ -519,11 +616,18 @@ def run():
             else:
                 cancel_now(command)
         elif operation == 'stop_navigation':
+            if navigation_runtime[0]['idle']:
+                reply(command,True,'已确认原厂导航退出；请重新加载地图并设置初始位姿')
+                return
+            if navigation_stop[0]['phase']=='stopping':
+                reply(command,True,'原厂导航正在正常退出，继续等待进程确认')
+                return
             if jobs.active('task') or external_task_running() or goal_pending[0] or remote_goals[0]:
                 raise ValueError('请先取消目标/巡航并确认实体静止')
             if len(launch_candidates())!=1:
                 raise ValueError('无法确认唯一原厂导航启动入口，不停止未知进程')
             pid = request_navigation_stop()
+            navigation_stop[0]={'phase':'stopping','pid':pid,'started':time.monotonic()}
             reply(command, True, '已向原厂导航 launch 请求正常退出，等待状态确认', pid=pid)
 
     def tick():
@@ -541,10 +645,14 @@ def run():
             except Exception as error:
                 reply(command, False, str(error))
         now = time.monotonic()
+        if not manual.busy and zero_pub[0] is not None:
+            node.destroy_publisher(zero_pub[0]);zero_pub[0]=None
         for name,client in lifecycle_clients.items():
             previous=lifecycle_pending.get(name)
             if previous and previous[0].done():
-                try:lifecycle_states[name]=previous[0].result().current_state.label
+                try:
+                    lifecycle_states[name]=previous[0].result().current_state.label
+                    lifecycle_seen[name]=now
                 except Exception:lifecycle_states[name]='unavailable'
                 lifecycle_pending.pop(name,None)
             elif previous and now-previous[1]>2:
@@ -552,6 +660,12 @@ def run():
             if name not in lifecycle_pending and now-lifecycle_last.get(name,-100)>1 and client.service_is_ready():
                 lifecycle_last[name]=now
                 lifecycle_pending[name]=(client.call_async(GetState.Request()),now)
+            if now-lifecycle_seen.get(name,-1e9)>2.5:lifecycle_states[name]='unavailable'
+        for ident,(command,future,started) in list(cancel_requests.items()):
+            if now-started>3:
+                cancel_requests.pop(ident,None)
+                cancel_client.remove_pending_request(future)
+                reply(command,False,'原厂取消接口3秒未应答；未确认停止，请核查现场和导航进程')
         previous=map_parameter_pending[0]
         if previous and previous[0].done():
             try:runtime_pcd[0]=previous[0].result().values[0].string_value
@@ -576,6 +690,7 @@ def run():
                 reply(command, False, '原厂 Task 尚未退出；请遥控接管，未声称已经停止')
     def report():
         now = time.monotonic()
+        task_external=external_task_running()
         for filename, identity in verified_files[0].items():
             try:
                 stat=Path(filename).stat()
@@ -586,12 +701,14 @@ def run():
               'pose': pose[0] if now-pose_seen[0] < 1.5 else None,
               'pose_stamp_ns':pose_source[0], 'pose_sequence':localization.tf_sequence,
               'localization':localization.snapshot(), 'lifecycle':dict(lifecycle_states),
-              'initialpose_ready':initial_pub.get_subscription_count()>0,
+              'initialpose_ready':not navigation_runtime[0]['idle'] and initial_pub.get_subscription_count()>0,
               'runtime_pcd':runtime_pcd[0], 'navigation_stoppable':len(launch_candidates())==1,
-              'navigation_active':all(lifecycle_states.get(k)=='active' for k in lifecycle_clients),
-              'action_ready': action_client.server_is_ready(), 'active_goal': remote_goals[0] or goal_pending[0],
-              'task_running': jobs.active('task') or external_task_running(),
-              'task_external': external_task_running(), 'navigation_owned': jobs.active('navigation'),
+              'navigation_runtime':navigation_runtime[0], 'navigation_stop':navigation_stop[0],
+              'navigation_active':not navigation_runtime[0]['idle'] and all(lifecycle_states.get(k)=='active' for k in lifecycle_clients),
+              'action_ready': not navigation_runtime[0]['idle'] and action_client.server_is_ready(), 'active_goal': remote_goals[0] or goal_pending[0],
+              'task_running': jobs.active('task') or task_external,
+              'task_external': task_external, 'navigation_owned': jobs.active('navigation'),
+              'manual_control':manual.snapshot(),
               'battery_percent': battery[0] if now-battery_seen[0] < 5 else None,
               'battery_topics': battery_topics,
               'goal': goal_summary[0], 'path': paths[0], 'time_synchronized': time_sync[0],
@@ -602,6 +719,22 @@ def run():
 
     def discover():
         factory_runtime[:] = factory_process_status(FACTORY)
+        navigation_runtime[0]=navigation_observation(jobs.active('navigation'))
+        if navigation_runtime[0]['idle']:
+            if goal_pending[0] or remote_goals[0]:goal_generation[0]+=1
+            goal_pending[0]=remote_goals[0]=False
+            goal_handle[0]=None;paths[0]=[];pose[0]=None;pose_seen[0]=0.;runtime_pcd[0]=''
+            lifecycle_states.clear();lifecycle_seen.clear()
+            for name,(future,_) in list(lifecycle_pending.items()):
+                lifecycle_clients[name].remove_pending_request(future)
+            lifecycle_pending.clear()
+            if map_parameter_pending[0]:
+                map_parameter.remove_pending_request(map_parameter_pending[0][0]);map_parameter_pending[0]=None
+            goal_summary[0]={'state':'导航进程已退出'}
+            localization.stable=0;localization.status_seen=-1e9;localization.tf_seen=-1e9
+            if navigation_stop[0]['phase']=='stopping':navigation_stop[0]={'phase':'complete'}
+        elif navigation_stop[0]['phase']=='stopping' and time.monotonic()-navigation_stop[0]['started']>20:
+            navigation_stop[0]={'phase':'timeout','reason':'20秒后仍有导航进程，未强制结束；请检查机载日志'}
         mapping_state[0] = {**mapping.snapshot(), 'start_supported': True, 'reason': '独立保存目录；原厂 Faster-LIO 算法及原地图保持不变'}
         try:
             time_sync[0] = subprocess.run(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'],
@@ -613,7 +746,11 @@ def run():
                 battery_subs[topic] = node.create_subscription(BatteryState, topic, battery_received, qos_profile_sensor_data)
                 battery_topics.append(topic)
 
-    threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True)]
+    manual_worker=ManualWorker(manual,handle_manual,
+        lambda event:emit(event,key='manual_control',control=True),
+        lambda command,error:reply(command,False,str(error)),stopping)
+    manual_thread=threading.Thread(target=manual_worker.run,name='manual-heartbeat',daemon=True)
+    threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True),manual_thread]
     for thread in threads:
         thread.start()
     available = sorted(p.stem for p in (FACTORY/'system/map').glob('*.yaml')
@@ -634,6 +771,8 @@ def run():
         # Disconnect never replays commands or pretends to cancel the remote goal.
         # Owned factory processes retain their identity in jobs.json for reconnection.
         stopping.set()
+        manual_thread.join(timeout=2)
+        manual.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

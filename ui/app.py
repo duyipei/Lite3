@@ -1,11 +1,11 @@
-"""python3 -m ui.app [--demo]；默认离线，不自动连接。"""
+"""默认不连接导航控制；独立恢复视频，--demo 完全离线。"""
 import argparse
 import os
 from pathlib import Path
 import sys
 import signal
 from PyQt5.QtCore import QTimer,Qt
-from PyQt5.QtGui import QFontDatabase,QFont
+from PyQt5.QtGui import QFontDatabase,QFont,QIcon
 from PyQt5.QtWidgets import QApplication
 from .window import ConsoleWindow
 
@@ -14,8 +14,8 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--demo',action='store_true')
     parser.add_argument('--connect',action='store_true',help='Connect the UI only; never sends a navigation goal')
     parser.add_argument('--map',dest='map_yaml',type=Path,help='Preselect a local map YAML')
-    parser.add_argument('--vision',action='store_true',help='Start/reuse the existing Jetson vision service, then show both previews')
-    parser.add_argument('--vision-fps',type=int,choices=[5,10,15,20],default=5)
+    parser.add_argument('--vision',action='store_true',help='Start/reuse the existing Jetson vision service, then show the detection preview')
+    parser.add_argument('--vision-fps',type=int,choices=[5,10,15,20,25,30],default=30)
     parser.add_argument('--screenshot',type=Path);parser.add_argument('--mapping',action='store_true')
     parser.add_argument('--quit-after',type=float)
     args=parser.parse_args()
@@ -24,6 +24,9 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     app=QApplication(sys.argv[:1]);app.setApplicationName('Lite3 Console')
     root=Path(__file__).resolve().parents[1]
+    app.setDesktopFileName('lite3-console')
+    app.setApplicationDisplayName('Lite3 巡检控制台')
+    app.setWindowIcon(QIcon(str(root/'ui/assets/lite3-console.svg')))
     family=None
     for font in (root/'dependencies/rootfs/usr/share/fonts').rglob('*.ttc'):
         ident=QFontDatabase.addApplicationFont(str(font))
@@ -43,11 +46,16 @@ def main():
                 window.startup_verify_timer.stop();window.verify_map()
         window.startup_verify_timer.timeout.connect(verify_connected_map);window.startup_verify_timer.start()
     def stop_viewer(*unused):
-        window.video.shutdown();window.link.close();app.quit()
+        window.manual.shutdown()
+        window.video.shutdown();window.battery.shutdown();window.link.close();app.quit()
     signal.signal(signal.SIGTERM,stop_viewer);signal.signal(signal.SIGINT,stop_viewer)
     app.aboutToQuit.connect(window.video.shutdown)
-    window.video.fps.setCurrentIndex([5,10,15,20].index(args.vision_fps))
-    if args.vision:QTimer.singleShot(700,lambda:window.video.manage('ensure'))
+    app.aboutToQuit.connect(window.battery.shutdown)
+    app.aboutToQuit.connect(window.manual.shutdown)
+    window.video.fps.setCurrentIndex(window.video.rates.index(args.vision_fps))
+    # VisionPanel restores its owned detector before opening the tunnel.
+    # --vision remains accepted for existing launch commands; do not start a
+    # second concurrent SSH ensure while the first cold startup is in progress.
     if args.mapping:QTimer.singleShot(400,lambda:window.page('mapping'))
     if args.screenshot:
         args.screenshot.parent.mkdir(parents=True,exist_ok=True)

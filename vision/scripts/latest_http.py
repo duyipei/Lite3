@@ -4,6 +4,7 @@ import json
 import socket
 import threading
 import time
+from collections import deque
 from urllib.parse import parse_qs, urlparse
 
 
@@ -15,6 +16,21 @@ class SnapshotStore:
         self.raw_result = None
         self.status = dict(state='initializing')
         self.max_age = max_age
+        self.sent_frames=self.send_errors=self.sent_bytes=0;self.send_ms=deque(maxlen=10000)
+
+    def note_send(self,size,elapsed_ms,error=False):
+        with self.lock:
+            self.send_errors+=int(error)
+            if not error:self.sent_frames+=1;self.sent_bytes+=size;self.send_ms.append(elapsed_ms)
+
+    def transport_status(self):
+        with self.lock:
+            values=tuple(self.send_ms)
+            result=dict(sent_frames=self.sent_frames,sent_bytes=self.sent_bytes,send_errors=self.send_errors)
+        values=sorted(values)
+        result.update(send_ms_mean=sum(values)/len(values) if values else 0.,
+            send_ms_p95=values[int((len(values)-1)*.95)] if values else 0.)
+        return result
 
     def update(self, jpeg, result, received_monotonic, raw_jpeg=None):
         if len(jpeg) > 1024*1024 or (raw_jpeg is not None and len(raw_jpeg)>1024*1024):
@@ -91,8 +107,11 @@ class SnapshotServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
             def setup(self):
-                self.request.settimeout(.5)
+                # An idle keep-alive read is not a frame send. Under Nav2 CPU
+                # contention a 300 ms idle timeout caused repeated reconnects.
+                self.request.settimeout(2.)
                 self.request.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+                self.request.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,65536)
                 super().setup()
 
             def log_message(self, *args):
@@ -107,6 +126,10 @@ class SnapshotServer:
 
             def respond(self):
                 path = urlparse(self.path)
+                if path.path=='/clock':
+                    self.send_payload(200,json.dumps({'wall_ns':time.time_ns(),
+                        'ntp_synchronized':store.get_status().get('ntp_synchronized',False)}).encode(),'application/json')
+                    return
                 if path.path == '/status':
                     self.send_payload(200, json.dumps(store.get_status(),allow_nan=False).encode(), 'application/json')
                     return
@@ -140,7 +163,17 @@ class SnapshotServer:
                            'X-Preview-Height': str(result.get('annotated_height',result['height'])),
                            'X-Gpu-Ms': '%.3f'%result.get('timings',{}).get('gpu_ms',0),
                            'X-Detection-Ms': '%.3f'%result.get('timings',{}).get('detection_ms',0)}
-                self.send_payload(200,payload,kind,headers)
+                headers.update({'X-Capture-Wall-Ns':str(result.get('timestamp_ns',0)),
+                    'X-Send-Wall-Ns':str(time.time_ns()),
+                    'X-Stage-Timings':json.dumps(result.get('timings',{}),separators=(',',':')),
+                    'X-Source-Pts-Ms':str(result.get('source_pts_ms','')),
+                    'X-Mode':result.get('mode','http')})
+                begin=time.monotonic_ns()
+                try:self.send_payload(200,payload,kind,headers)
+                except OSError:
+                    if kind=='image/jpeg':store.note_send(0,0,True)
+                    raise
+                if kind=='image/jpeg':store.note_send(len(payload),(time.monotonic_ns()-begin)/1e6)
 
             def send_payload(self, code, payload, kind, headers=None):
                 self.send_response(code)
@@ -152,7 +185,9 @@ class SnapshotServer:
                     self.send_header(key,value)
                 self.end_headers()
                 if payload:
-                    self.wfile.write(payload)
+                    self.request.settimeout(.5)
+                    try:self.wfile.write(payload)
+                    finally:self.request.settimeout(2.)
 
         self.server = BoundedServer((host,int(port)),Handler)
         self.thread = threading.Thread(target=self.server.serve_forever,
