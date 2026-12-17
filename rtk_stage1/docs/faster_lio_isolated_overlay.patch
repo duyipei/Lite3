@@ -1,0 +1,57 @@
+--- backups/factory_rtk_stage1_20261216T085926Z/rootfs/home/ysc/lite_cog_ros2/slam/src/faster_lio/src/laser_mapping.cc	2024-08-06 14:42:04.896576000 +0800
++++ rtk_stage1_ws/src/faster_lio/src/laser_mapping.cc	2026-12-16 17:05:45.243102994 +0800
+@@ -89,6 +89,8 @@
+     declare_parameter<bool>("mapping.extrinsic_est_en", true);
+     declare_parameter<bool>("pcd_save.pcd_save_en", false);
+     declare_parameter<int>("pcd_save.interval", -1);
++    // RTK stage-1 isolated overlay: configurable PCD output path (no hardcoded factory map path).
++    declare_parameter<std::string>("pcd_save.output_path", "");
+     declare_parameter<std::vector<double>>("mapping.extrinsic_T", std::vector<double>());
+     declare_parameter<std::vector<double>>("mapping.extrinsic_R", std::vector<double>());
+ 
+@@ -128,6 +130,7 @@
+     get_parameter<bool>("mapping.extrinsic_est_en", extrinsic_est_en_);
+     get_parameter<bool>("pcd_save.pcd_save_en", pcd_save_en_);
+     get_parameter<int>("pcd_save.interval", pcd_save_interval_);
++    get_parameter<std::string>("pcd_save.output_path", pcd_output_path_);
+     get_parameter<std::vector<double>>("mapping.extrinsic_T", extrinT_);
+     get_parameter<std::vector<double>>("mapping.extrinsic_R", extrinR_);
+ 
+@@ -823,7 +826,13 @@
+             pcd_index_++;
+             // std::string all_points_dir(std::string(std::string(ROOT_DIR) + "PCD/scans_") + std::to_string(pcd_index_) +
+             //                            std::string(".pcd"));
+-            std::string all_points_dir(std::string("/home/ysc/lite_cog_ros2/system/map/lite3") + std::string(".pcd"));
++            const std::string all_points_dir = pcd_output_path_;
++            if (all_points_dir.empty()) {
++                LOG(ERROR) << "pcd_save.output_path is required in the isolated overlay; refusing to overwrite factory map";
++                pcl_wait_save_->clear();
++                scan_wait_num = 0;
++                return;
++            }
+             pcl::PCDWriter pcd_writer;
+             LOG(INFO) << "current scan saved to /PCD/" << all_points_dir;
+             pcd_writer.writeBinary(all_points_dir, *pcl_wait_save_);
+@@ -940,7 +949,11 @@
+         // std::string file_name = std::string("scans.pcd");
+         // std::string all_points_dir(std::string(std::string(ROOT_DIR) + "PCD/") + file_name);
+         // std::string file_name = std::string("lite3.pcd");
+-        std::string all_points_dir(std::string("/home/ysc/lite_cog_ros2/system/map/lite3") + std::string(".pcd"));
++        const std::string all_points_dir = pcd_output_path_;
++        if (all_points_dir.empty()) {
++            LOG(ERROR) << "pcd_save.output_path is required in the isolated overlay; factory map not written";
++            return;
++        }
+         pcl::PCDWriter pcd_writer;
+         // LOG(INFO) << "current scan saved to /PCD/" << file_name;
+         LOG(INFO) << "current scan saved to " << all_points_dir;
+--- backups/factory_rtk_stage1_20261216T085926Z/rootfs/home/ysc/lite_cog_ros2/slam/src/faster_lio/include/laser_mapping.h	2024-07-22 16:23:29.000000000 +0800
++++ rtk_stage1_ws/src/faster_lio/include/laser_mapping.h	2026-12-16 17:05:45.243102994 +0800
+@@ -166,6 +166,7 @@
+     bool pcd_save_en_ = false;
+     bool runtime_pos_log_ = true;
+     int pcd_save_interval_ = -1;
++    std::string pcd_output_path_;
+     bool path_save_en_ = false;
+     std::string dataset_;
+ 

@@ -12,11 +12,11 @@ class LatestPublicationWorker:
         self.percentile_ns=0;self.percentiles={'publish_p95_ms':0.,'publish_p99_ms':0.}
         self.thread=threading.Thread(target=self._run,name='latest-vision-publication',daemon=True);self.thread.start()
 
-    def submit(self,result,jpeg):
+    def submit(self,result):
         with self.condition:
             if self.stopping:return
             if self.pending is not None:self.dropped+=1
-            self.pending=(result,jpeg);self.condition.notify()
+            self.pending=result;self.condition.notify()
 
     def _run(self):
         while True:
@@ -25,7 +25,7 @@ class LatestPublicationWorker:
                 if self.stopping:return
                 item,self.pending=self.pending,None
             start=time.monotonic_ns()
-            try:self.callback(*item)
+            try:self.callback(item)
             except Exception as error:
                 with self.condition:self.errors+=1;self.error=str(error)
                 continue

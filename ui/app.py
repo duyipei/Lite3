@@ -46,6 +46,9 @@ def main():
                 window.startup_verify_timer.stop();window.verify_map()
         window.startup_verify_timer.timeout.connect(verify_connected_map);window.startup_verify_timer.start()
     def stop_viewer(*unused):
+        if window.mapping_process.active:
+            window.log('建图批次仍在运行，请在建图页结束并等待保存。')
+            return
         window.manual.shutdown()
         window.video.shutdown();window.battery.shutdown();window.link.close();app.quit()
     signal.signal(signal.SIGTERM,stop_viewer);signal.signal(signal.SIGINT,stop_viewer)

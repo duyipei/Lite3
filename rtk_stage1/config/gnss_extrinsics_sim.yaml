@@ -1,0 +1,24 @@
+schema_version: rtk-stage1/extrinsics/1
+status: SIMULATION_ONLY
+simulation_only: true
+data_source: SIMULATION_ONLY
+base_link_frame: base_link
+lio_body_frame: body
+# Synthetic, explicit values for SIMULATION_ONLY algorithm tests only.
+# These are NOT measurements of the real robot.
+primary_antenna:
+  frame: base_link
+  translation_m: [0.25, 0.0, 0.35]
+  uncertainty_m: [0.01, 0.01, 0.01]
+  confirmed: false
+lio_body_to_base_link:
+  translation_m: [0.0, 0.0, 0.0]
+  rotation_xyzw: [0.0, 0.0, 0.0, 1.0]
+  confirmed: false
+dual_antenna:
+  antenna1_to_antenna2_baseline_m: 0.5
+  baseline_yaw_offset_deg: 5.0
+  heading_definition: clockwise_true_north_ANT1_to_ANT2
+  confirmed: false
+notes: >-
+  SIMULATION_ONLY extrinsics used exclusively for offline/isolated algorithm tests.

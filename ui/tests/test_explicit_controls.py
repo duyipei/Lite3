@@ -49,7 +49,7 @@ class ExplicitControlsTests(unittest.TestCase):
 
     def test_every_ui_selector_uses_explicit_controls(self):
         window=ConsoleWindow(demo=True)
-        self.assertEqual(len(window.findChildren(QComboBox)),3)
+        self.assertEqual(len(window.findChildren(QComboBox)),4)
         self.assertTrue(all(isinstance(w,ClickComboBox) for w in window.findChildren(QComboBox)))
         self.assertEqual(len(window.findChildren(QDoubleSpinBox)),6)
         self.assertTrue(all(isinstance(w,ClickDoubleSpinBox) for w in window.findChildren(QDoubleSpinBox)))

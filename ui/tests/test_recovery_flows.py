@@ -1,5 +1,5 @@
 import os,signal,subprocess,sys,tempfile,time,unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'ui/backend'))
 import factory_isolated_mapping as iso
@@ -17,72 +17,83 @@ class IsolationTests(unittest.TestCase):
         share=package/'share/faster_lio'
         self.launch=share/'launch/mapping_c16.launch.py'
         self.launch.parent.mkdir(parents=True)
-        self.launch.write_bytes((ROOT/'restored/factory/slam/src/faster_lio/launch/mapping_c16.launch.py').read_bytes())
-        for path in (package/'lib/faster_lio/run_mapping_online',share/'config/c16.yaml'):
-            path.parent.mkdir(parents=True);path.write_bytes(b'original')
+        self.launch.write_bytes(b'mock launch')
+        for key,value in [('PINS',{str(self.launch):iso.named.sha256(self.launch)}),('ROOT',self.factory)]:
+            mock=patch.object(iso.flow,key,value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        driver=patch.object(iso,'wait_driver')
+        driver.start()
+        self.addCleanup(driver.stop)
         self.inputs=iso.prepare(self.factory,self.job)
 
     def test_factory_function_and_no_private_binary(self):
-        source=(self.job/'factory_mapping.launch.py').read_text()
-        compile(source,'<adapter>','exec')
-        self.assertIn("['generate_launch_description']()",source)
-        self.assertNotIn('launch_rviz',source)
+        for stage in ('mapping',):
+            self.assertTrue((self.job/(stage+'.launch.py')).exists())
+            script=iso.mapping_command(self.factory,self.job)[2]
+            self.assertIn('exec ros2 launch',script)
+            for fragment in ('--noninteractive','sigterm_timeout','--ros-args','ROS_DOMAIN_ID','RMW_IMPLEMENTATION'):
+                self.assertNotIn(fragment,script)
         self.assertFalse((self.job/'run_mapping_online').exists())
         self.assertEqual(iso.factory_inputs(self.factory),self.inputs)
 
-    def test_mapping_environment_does_not_inherit_navigation(self):
+    def test_mapping_environment_preserves_ssh_paths(self):
         with patch.dict(os.environ, {'PYTHONPATH':'/test/nav/install/python','LD_LIBRARY_PATH':'/test/nav/install/lib:/usr/lib/cuda','AMENT_PREFIX_PATH':'/test/nav/install'}):
             env=iso.mapping_environment(self.job)
-            self.assertNotIn('AMENT_PREFIX_PATH',env)
-            self.assertNotIn('PYTHONPATH',env)
-            self.assertEqual(env['LD_LIBRARY_PATH'],'/usr/lib/cuda')
+            self.assertEqual(env,dict(os.environ))
+            self.assertEqual(env['PYTHONPATH'],os.environ['PYTHONPATH'])
             self.assertIn('nav/install',os.environ['PYTHONPATH'])
 
     def test_changed_launch_refused(self):
         self.launch.write_text('raise Exception()')
         with self.assertRaises(ValueError):iso.factory_inputs(self.factory)
 
-    def test_refuse_reused_output(self):
-        (self.job/'output/lite3.pcd').touch()
-        with self.assertRaises(RuntimeError):iso.isolated_command(self.factory,self.job,['true'])
-
     def test_original_pcd_preserved_and_published_exactly(self):
-        payload=b'FIELDS x y z\nSIZE 4 4 4\nPOINTS 1\nDATA binary\n'+bytes(12)
-        def finish(command,job):
-            (job/'output/lite3.pcd').write_bytes(payload)
+        payload=b'FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nWIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA binary\n'+bytes(12)
+        (self.job/'inputs.ready').touch()
+        def finish(command,job,cwd):
+            self.assertEqual(cwd,self.root)
+            self.assertFalse((self.maps/'lite3.pcd').exists())
+            markers=['finishing mapping','current scan saved to '+str(self.maps/'lite3.pcd'),
+                     'finish done','process has finished cleanly']
+            (job/'mapping.log').write_text(''.join('[run_mapping_online-1] '+m+'\n' for m in markers))
+            (self.maps/'lite3.pcd').write_bytes(payload)
             return 0,True
-        with patch.object(iso.named,'factory_command',return_value=['true']),patch.object(iso,'run_isolated',finish):
-            record=iso.run_capture(self.factory,self.root,'20261214_03',self.job,self.inputs)
-        self.assertEqual(record['phase'],'saved')
+        with patch.object(iso,'run_isolated',finish),patch.object(Path,'home',return_value=self.root):
+            record=iso.run_capture(self.factory,self.root,'field',self.job,self.inputs)
+        self.assertEqual(record['phase'],'pcd_saved')
+        self.assertTrue(record['finish_verified'])
+        self.assertFalse(record['trajectory'])
+        self.assertEqual(record['sha256'],iso.named.sha256(self.maps/'lite3.pcd'))
         self.assertEqual(Path(record['path']).read_bytes(),payload)
-        self.assertEqual((self.maps/'lite3.pcd').read_bytes(),b'KEEP')
-        self.assertTrue(record['factory_files_unchanged'] and record['originals_unchanged'])
+        self.assertEqual(Path(record['backup']).read_bytes(),b'KEEP')
 
-    def test_missing_isolation_is_fatal(self):
-        with patch.object(iso.named,'factory_command',return_value=['true']),patch.object(iso,'run_isolated',return_value=(1,False)):
+    def test_missing_finish_is_fatal(self):
+        (self.job/'inputs.ready').touch()
+        (self.job/'mapping.log').touch()
+        with patch.object(iso,'run_isolated',return_value=(0,True)),patch.object(Path,'home',return_value=self.root):
             with self.assertRaises(RuntimeError):iso.run_capture(self.factory,self.root,'test',self.job,self.inputs)
-        self.assertFalse((self.job/'test.pcd').exists())
+        self.assertIn('PCD_SAVE_FAILED',(self.job/'mapping_result.json').read_text())
 
-    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(),'requires bubblewrap')
-    def test_sigint_and_output_mount(self):
-        target=self.maps/'lite3.pcd'
-        cmd=iso.isolated_command(self.factory,self.job,[sys.executable,'-c',
-            'import signal,time,sys,pathlib; p=pathlib.Path(sys.argv[1]); assert not p.exists(); '
-            'signal.signal(2,lambda *_: (p.write_bytes(b"NEW"),sys.exit(0))); '
-            'pathlib.Path("ready").touch();time.sleep(6)',str(target)])
-        code='import factory_isolated_mapping as i;from pathlib import Path;assert i.run_isolated(%r,Path(%r))==(0,True)'%(cmd,str(self.job))
-        p=subprocess.Popen([sys.executable,'-c',code],cwd=ROOT/'ui/backend')
-        try:
-            for _ in range(100):
-                if (self.job/'ready').exists() or p.poll() is not None:break
-                time.sleep(.04)
-            self.assertTrue((self.job/'ready').exists())
-            p.send_signal(signal.SIGINT)
-            self.assertEqual(p.wait(timeout=8),0)
-            self.assertEqual(target.read_bytes(),b'KEEP')
-            self.assertEqual((self.job/'output/lite3.pcd').read_bytes(),b'NEW')
-        finally:
-            if p.poll() is None:p.terminate();p.wait(timeout=8)
+    def test_init_motion_marks_map_invalid(self):
+        (self.job/'inputs.ready').touch()
+        iso.diag.write(self.job/'mapping/sensor_snapshot.json',
+                       dict(ready=True,identity=iso.diag.identity(iso.diag.processes(self.factory))))
+        def finish(command,job,cwd):
+            iso.diag.write(job/'mapping/init_static.json',
+                           dict(state='failed',reason_text='初始化期间检测到运动'))
+            (job/'mapping.log').write_text('')
+            return 0,True
+        with patch.object(iso,'run_isolated',finish),patch.object(Path,'home',return_value=self.root):
+            with self.assertRaisesRegex(RuntimeError,'本次建图无效'):
+                iso.run_capture(self.factory,self.root,'test',self.job,self.inputs)
+        self.assertIn('INIT_STATIC_FAILED',(self.job/'mapping_result.json').read_text())
+
+    def test_refuse_link(self):
+        link=self.root/'link'
+        link.symlink_to(self.maps/'lite3.pcd')
+        with self.assertRaises(ValueError):iso.preserve(link,self.job)
+        self.assertEqual(link.read_bytes(),b'KEEP')
 
 class ReadinessTests(unittest.TestCase):
     def setUp(self):self.now=100.;self.e=LocalizationEvidence(lambda:self.now)

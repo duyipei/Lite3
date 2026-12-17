@@ -1,0 +1,54 @@
+# RTK stage-1 default parameters (used by CLI scripts and node defaults).
+outdoor_only: true
+rtk_mapping_outdoor_only_note: "RTK mapping is supported for outdoor use only; indoor and other environments are not supported."
+
+bridge:
+  snapshot_path: /run/lite3-rtk/latest.json
+  publish_rate_hz: 1.0
+  fix_topic: /gnss/fix
+  heading_topic: /gnss/heading
+  status_topic: /gnss/status
+  time_reference_topic: /gnss/time_reference
+  default_data_source: REAL_GNSS_DIAGNOSTIC_ONLY
+
+time_sync:
+  allowed_fix_types: [RTK_FIXED]
+  max_diff_age_s: 5.0
+  max_hdop: 3.0
+  max_time_gap_s: 0.5
+  max_gnss_latency_s: 2.0
+  min_gnss_latency_s: -0.5
+  min_clock_samples: 5
+  max_clock_jitter_s: 0.15
+  max_clock_residual_s: 0.5
+
+registration:
+  min_samples: 10
+  max_iterations: 800
+  random_seed: 20261216
+  inlier_threshold_m: 0.5
+  min_inliers: 6
+  min_inlier_ratio: 0.6
+  max_inlier_rmse_m: 0.35
+  max_inlier_p95_m: 0.6
+  max_segment_rmse_m: 0.5
+  min_axis_ratio: 0.02
+  min_second_std_m: 0.2
+  min_extent_m: 1.0
+  min_triangle_area_m2: 0.25
+
+heading:
+  max_std_deg: 5.0
+  min_baseline_m: 0.2
+  allowed_solution_types: [NARROW_INT]
+
+initializer:
+  required_consecutive_fixes: 3
+  max_fix_age_s: 5.0
+  max_heading_age_s: 5.0
+  level_uncertainty_deg: 5.0
+  production_topic: /initialpose
+  simulation_test_topic: /rtk_stage1_test/initialpose
+
+recording:
+  topics: [/rslidar_points, /imu/data, /Odometry, /path, /gnss/fix, /gnss/heading, /gnss/status, /gnss/time_reference, /tf, /tf_static]

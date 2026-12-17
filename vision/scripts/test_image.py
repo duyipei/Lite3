@@ -10,7 +10,29 @@ import numpy as np
 
 from settings import read_config
 from tensorrt_inference import TensorRTModel
-from yolo_processing import annotate, detect, preprocess
+from yolo_processing import detect, preprocess
+
+
+def annotate(image, detections, fps, timings, preview_width=None):
+    # Draw at the transmitted resolution instead of drawing a full 720p frame
+    # and resizing all of it afterwards. Detection coordinates stay original.
+    height, width = image.shape[:2]
+    if preview_width is not None and width > preview_width:
+        canvas = cv2.resize(image, (int(preview_width), round(height*preview_width/width)))
+    else:
+        canvas = image.copy()
+    sx, sy = canvas.shape[1]/width, canvas.shape[0]/height
+    font_scale = .48 if canvas.shape[1] <= 640 else .6
+    for d in detections:
+        x1, y1, x2, y2 = [int(round(v*s)) for v,s in zip(d['bbox_xyxy'],(sx,sy,sx,sy))]
+        label = '%s %.2f' % (d['class_name'], d['confidence'])
+        color = (50 + d['class_id'] * 29 % 200, 220, 50 + d['class_id'] * 53 % 200)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(canvas, label, (x1, max(18, y1-6)), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, 1, cv2.LINE_AA)
+    cv2.rectangle(canvas, (0, 0), (min(canvas.shape[1], 830), 34), (0, 0, 0), -1)
+    text = 'YOLO11n | %.1f FPS | GPU %.1f ms | Detect %.1f ms' % (fps, timings['gpu_ms'], timings['detection_ms'])
+    cv2.putText(canvas, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), 1, cv2.LINE_AA)
+    return canvas
 
 
 def main():

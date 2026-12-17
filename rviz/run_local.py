@@ -3,19 +3,26 @@
 from pathlib import Path
 import argparse,fcntl,json,os,signal,subprocess,sys,time,yaml
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'ui/backend'))
-from factory_rviz_state import load_local_map
+from factory_rviz_state import companion, load_local_map
 
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('map_yaml',type=Path);parser.add_argument('--mapping',action='store_true');args=parser.parse_args()
     local=load_local_map(args.map_yaml)
+    pcd=companion(local['yaml'])
+    if pcd is None:
+        raise SystemExit('缺少本地 PCD')
+    remote_map=Path('/home/ysc/lite_cog_ros2/system/map')
+    if pcd.parent!=Path(local['yaml']).parent:
+        remote_map/=pcd.stem
     lock=(ROOT/'results/local_rviz.lock').open('a')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:raise SystemExit('本机 RViz 会话已运行。切换地图前请先关闭原 RViz 窗口。')
     deployment=json.loads((ROOT/'results/console_release.json').read_text())
     out=ROOT/'results'/('local_rviz_'+time.strftime('%Y%m%d_%H%M%S'));out.mkdir()
     import hashlib
-    descriptor=dict(local['descriptor'],pcd_path='/home/ysc/lite_cog_ros2/system/map/'+args.map_yaml.stem+'.pcd',pcd_sha256=hashlib.sha256(args.map_yaml.with_suffix('.pcd').read_bytes()).hexdigest())
+    descriptor=dict(local['descriptor'],pcd_path=str(remote_map/pcd.name),
+                    pcd_sha256=hashlib.sha256(pcd.read_bytes()).hexdigest())
     (out/'expected_map.json').write_text(json.dumps(descriptor))
     config_source=ROOT/('restored/factory/slam/src/faster_lio/config/c16.rviz' if args.mapping else 'restored/factory/nav/src/dr_nav2/rviz/dr_nav2.rviz')
     config=yaml.safe_load(config_source.read_text())

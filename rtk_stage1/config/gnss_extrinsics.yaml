@@ -1,0 +1,26 @@
+schema_version: rtk-stage1/extrinsics/1
+status: UNCONFIRMED
+simulation_only: false
+base_link_frame: base_link
+lio_body_frame: body
+# base_link -> GNSS primary antenna phase center; must be measured on the real robot.
+primary_antenna:
+  frame: base_link
+  translation_m: null
+  uncertainty_m: null
+  confirmed: false
+# Pose of the Faster-LIO body (IMU) frame expressed in base_link.
+lio_body_to_base_link:
+  translation_m: null
+  rotation_xyzw: null
+  confirmed: false
+# UM982 dual-antenna baseline installation.
+dual_antenna:
+  antenna1_to_antenna2_baseline_m: null
+  # forward_heading_clockwise_from_north = heading_deg + baseline_yaw_offset_deg
+  baseline_yaw_offset_deg: null
+  heading_definition: clockwise_true_north_ANT1_to_ANT2
+  confirmed: false
+notes: >-
+  UNCONFIRMED template. Values must be measured on the robot before any real map
+  georeference can become VALID. Not measured in stage 1.

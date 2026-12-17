@@ -7,7 +7,7 @@ import time
 
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image, PointCloud2, Imu, CompressedImage
+from sensor_msgs.msg import Image, PointCloud2, Imu
 from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 from nav_msgs.msg import Odometry
@@ -43,7 +43,7 @@ def main():
     topics=[('/camera/color/image_raw',Image),('/camera/depth/image_rect_raw',Image),
         ('/camera/depth/color/points',PointCloud2),('/rslidar_points',PointCloud2),('/imu/data',Imu),
         ('/tf',TFMessage),('/leg_odom2',Odometry),('/patrol/vision/detections',String),
-        ('/patrol/vision/status',String),('/patrol/vision/image_annotated/compressed',CompressedImage)]
+        ('/patrol/vision/status',String)]
     if a.topics:
         unknown=set(a.topics)-{t for t,_ in topics}
         if unknown:p.error('Unknown probe topics: '+', '.join(sorted(unknown)))

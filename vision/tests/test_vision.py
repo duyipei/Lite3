@@ -1,6 +1,5 @@
 """Meaningful math, freshness and transport tests; no CUDA/ROS required."""
 import json
-import http.client
 from pathlib import Path
 import sys
 import threading
@@ -12,11 +11,9 @@ import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from camera_adapter import LatestCamera, Frame
-from latest_http import SnapshotServer, SnapshotStore
 from settings import read_config
-from yolo_processing import COCO_NAMES, Letterbox, postprocess, preprocess, annotate
-from preview_client import SnapshotClient
-from jpeg_worker import LatestJpegWorker
+from yolo_processing import COCO_NAMES, Letterbox, postprocess, preprocess
+from test_image import annotate
 
 
 def prediction(rows):
@@ -75,71 +72,6 @@ class YoloMathTests(unittest.TestCase):
 
 
 class FreshnessTests(unittest.TestCase):
-    def test_raw_and_annotated_share_sequence_without_overlay_leak(self):
-        store=SnapshotStore(max_age=1);server=SnapshotServer(store,port=0)
-        conn=http.client.HTTPConnection('127.0.0.1',server.server.server_address[1],timeout=2)
-        result=dict(sequence=12,run_id='dual-test',width=1280,height=720,annotated_width=640,annotated_height=360)
-        try:
-            store.update(b'annotated-jpeg',result,time.monotonic(),raw_jpeg=b'original-jpeg')
-            for path,expected in [('/raw.jpg',b'original-jpeg'),('/frame.jpg',b'annotated-jpeg')]:
-                conn.request('GET',path+'?after=11&wait_ms=50');response=conn.getresponse()
-                self.assertEqual(response.status,200);self.assertEqual(response.read(),expected)
-                self.assertEqual(response.getheader('X-Frame-Sequence'),'12')
-            store.invalidate()
-            for path in ['/raw.jpg','/frame.jpg']:
-                conn.request('GET',path);response=conn.getresponse();response.read();self.assertEqual(response.status,204)
-        finally:conn.close();server.close()
-
-    def test_jpeg_worker_keeps_newest_frame_and_drops_stale_input(self):
-        config=read_config();store=SnapshotStore();worker=LatestJpegWorker(config,store)
-        image=np.zeros((72,128,3),np.uint8)
-        timing=dict(gpu_ms=18.,detection_ms=30.)
-        try:
-            for sequence in range(500):
-                worker.submit(Frame(image,sequence,time.monotonic(),time.time_ns()),[],timing,20,'worker-test',time.perf_counter())
-            deadline=time.monotonic()+2
-            while time.monotonic()<deadline:
-                sample=store.get()
-                if sample and sample[1]['sequence']==499:break
-                time.sleep(.005)
-            else:self.fail('Latest JPEG was not encoded')
-            self.assertEqual(sample[1]['run_id'],'worker-test')
-            self.assertEqual(cv2.imdecode(np.frombuffer(sample[0],np.uint8),cv2.IMREAD_COLOR).shape,image.shape)
-            self.assertGreater(worker.status()['dropped_pending_frames'],0)
-            self.assertEqual(worker.status()['errors'],0)
-            store.invalidate()
-            worker.submit(Frame(image,500,time.monotonic()-2,time.time_ns()),[],timing,20,'worker-test',time.perf_counter())
-            deadline=time.monotonic()+1
-            while worker.status()['stale_frames']==0 and time.monotonic()<deadline:time.sleep(.005)
-            self.assertIsNone(store.get());self.assertGreater(worker.status()['stale_frames'],0)
-        finally:worker.close()
-        self.assertFalse(worker.thread.is_alive())
-
-    def test_shared_client_handles_new_model_session_with_lower_frame_sequence(self):
-        store=SnapshotStore(max_age=.2);server=SnapshotServer(store,port=0)
-        client=SnapshotClient(server.server.server_address[1],poll_fps=60,max_age=.2)
-        jpeg=cv2.imencode('.jpg',np.zeros((36,64,3),np.uint8))[1].tobytes()
-        def publish(run,sequence):
-            store.update(jpeg,dict(run_id=run,sequence=sequence,width=1280,height=720,
-                annotated_width=64,annotated_height=36,fps=20),time.monotonic())
-        def wait_run(run):
-            deadline=time.monotonic()+2
-            while time.monotonic()<deadline:
-                packet=client.take_latest()
-                if packet and packet['run_id']==run:return packet
-                time.sleep(.005)
-            self.fail('No fresh packet for '+run)
-        try:
-            publish('old',1000);client.start();old=wait_run('old')
-            self.assertEqual(old['sequence'],1000)
-            publish('new',1);new=wait_run('new')
-            self.assertEqual(new['sequence'],1);self.assertEqual(new['width'],64)
-            self.assertEqual(new['jpeg'],jpeg)
-            store.invalidate();time.sleep(.25)
-            self.assertIsNone(client.take_latest())
-            self.assertEqual(client.duplicates,0)
-        finally:client.close();server.close()
-
     def test_camera_single_slot_duplicate_and_stale(self):
         camera=LatestCamera(read_config())
         image=np.zeros((10,10,3),np.uint8)
@@ -147,26 +79,3 @@ class FreshnessTests(unittest.TestCase):
         self.assertIsNotNone(camera.newer_than(99));self.assertIsNone(camera.newer_than(100))
         camera.latest=Frame(image,101,time.monotonic()-2,time.time_ns())
         self.assertIsNone(camera.newer_than(100))
-
-    def test_http_overwrite_freshness_and_disconnect(self):
-        store=SnapshotStore(max_age=.1);server=SnapshotServer(store,port=0)
-        port=server.server.server_address[1]
-        def get(path):
-            c=http.client.HTTPConnection('127.0.0.1',port,timeout=1)
-            c.request('GET',path);r=c.getresponse();data=r.read();code=r.status;c.close();return code,data
-        try:
-            for i in range(1000):store.update(b'jpeg',dict(sequence=i,width=1280,height=720),time.monotonic())
-            self.assertEqual(get('/frame.jpg?after=998'),(200,b'jpeg'))
-            self.assertEqual(get('/frame.jpg?after=999')[0],204)
-            self.assertEqual(get('/frame.jpg?after=bad')[0],400)
-            store.result=(b'old',dict(sequence=1000),time.monotonic()-1)
-            self.assertEqual(get('/frame.jpg')[0],204)
-            store.set_status(dict(state='running'))
-            self.assertEqual(json.loads(get('/status')[1])['state'],'running')
-            deadline=time.monotonic()+1
-            while server.server.slots._value!=4 and time.monotonic()<deadline:time.sleep(.005)
-            self.assertEqual(server.server.slots._value,4)
-        finally:server.close()
-
-
-if __name__=='__main__':unittest.main()

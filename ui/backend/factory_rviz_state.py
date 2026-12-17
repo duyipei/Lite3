@@ -167,6 +167,14 @@ def same_grid(left, right):
         return False
 
 
+def companion(yaml_path):
+    path = Path(yaml_path)
+    candidates = [path.with_suffix('.pcd')]
+    if path.parent.name == 'output':
+        candidates.append(path.parent.parent/'input'/(path.stem+'.pcd'))
+    return next((p for p in candidates if p.is_file()), None)
+
+
 def load_local_map(yaml_path):
     """Nav2 trinary semantics, including strict thresholds and vertical flip."""
     import numpy as np

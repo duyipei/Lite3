@@ -311,11 +311,12 @@ def main():
         if args.video:
             try:
                 from ui.video import ssh_setup
-                from vision.scripts.preview_client import tunnel
+                from vision.scripts.ssh_stream import tunnel
+                from vision.scripts.settings import read_config
                 options,env=ssh_setup(args.robot)
-                video_port,tunnel_process=tunnel(args.robot,None,8765,ssh_options=options,env=env)
-                from vision.scripts.preview_client import SnapshotClient
-                probe=SnapshotClient(video_port);probe.start();received=set();deadline=time.monotonic()+15
+                video_port,tunnel_process=tunnel(args.robot,None,read_config()["relay_port"],ssh_options=options,env=env)
+                from ui.video_stream import LatestDecodedClient
+                probe=LatestDecodedClient(video_port);probe.start();received=set();deadline=time.monotonic()+15
                 try:
                     while time.monotonic()<deadline and len(received)<2:
                         packet=probe.take_latest()

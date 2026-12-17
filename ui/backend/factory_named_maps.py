@@ -174,7 +174,7 @@ def run_native(command, job):
     return code, interrupted[0]
 
 
-def validate_pcd(path):
+def validate_pcd(path, strict=False):
     header = {}
     with Path(path).open("rb") as stream:
         for unused in range(50):
@@ -199,9 +199,18 @@ def validate_pcd(path):
     sizes = list(map(int, header["SIZE"]))
     if len(counts) != len(fields) or len(sizes) != len(fields):
         raise ValueError("PCD字段长度不一致")
-    if Path(path).stat().st_size < offset + points * sum(
-            size * count for size, count in zip(sizes, counts)):
+    minimum = offset + points * sum(size * count for size, count in zip(sizes,counts))
+    if Path(path).stat().st_size < minimum:
         raise ValueError("PCD数据未保存完整")
+    if strict:
+        width, height = int(header['WIDTH'][0]), int(header['HEIGHT'][0])
+        if (width <= 0 or height <= 0 or width * height != points or min(counts + sizes) <= 0
+                or len(header['TYPE']) != len(fields) or len(set(fields)) != len(fields)
+                or any((header['TYPE'][i], sizes[i], counts[i]) != ('F',4,1)
+                       for i,k in enumerate(fields) if k in ('x','y','z'))):
+            raise ValueError('PCD尺寸或字段异常')
+        if Path(path).stat().st_size != minimum:
+            raise ValueError("PCD 数据长度异常")
     return points
 
 
@@ -282,11 +291,20 @@ def capture_named_map(factory, project, name, command, probe=busy_processes,
     return record, job
 
 
-def validate_named_files(factory, name):
+def map_file_paths(factory, name):
     validate_name(name)
     directory = Path(factory) / "system/map"
-    files = {suffix: directory / (name + "." + suffix)
-             for suffix in ("pcd", "pgm", "yaml")}
+    files = {suffix: directory / (name + "." + suffix) for suffix in ("pcd", "pgm", "yaml")}
+    published = directory / name
+    if any(os.path.lexists(path) for path in files.values()) or not os.path.lexists(published):
+        return files
+    if published.is_symlink() or not published.is_dir():
+        raise ValueError("机载独立地图目录异常：" + str(published))
+    return {suffix: published / path.name for suffix, path in files.items()}
+
+
+def validate_named_files(factory, name):
+    files = map_file_paths(factory, name)
     for path in files.values():
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError("地图三件套缺失：" + str(path))

@@ -11,6 +11,26 @@ import tempfile
 import threading
 import time
 import uuid
+import mapping_diagnostics as diag
+
+
+def original_environment():
+    # Private pipe captured before the adapter's navigation overlays. Never log it.
+    fd = os.environ.pop('_LITE3_SSH_FD', None)
+    if fd is None:
+        return None
+    with os.fdopen(int(fd),'rb') as stream:
+        env = dict(item.split('=',1) for item in os.fsdecode(stream.read()).split('\0') if '=' in item)
+    if not env.get('HOME') or not env.get('PATH'):
+        raise RuntimeError('SSH 原环境缺失')
+    for k,v in diag.EXPECTED.items():
+        if k!='ROS_DISTRO':
+            env.setdefault(k,v)
+    return env
+
+
+SSH_ENV = original_environment()
+
 
 from factory_console_model import (COMMANDS, FRESH_COMMANDS, CLIENT_LEASE_SECONDS, ClientLease, InteractionTokens, Decoder, PROTOCOL, battery_percent,
     encode_frame, point, points, stage_factory_task, validate_map_point, validate_name)
@@ -18,13 +38,18 @@ from factory_rviz_state import DisplayQueue, atomic_json, grid_descriptor, same_
 import factory_named_maps as named
 from console_readiness import LocalizationEvidence,sensor_stamp_fresh
 from console_factory_jobs import ensure_lidar, prepare_navigation
-from factory_console_map_service import MappingService, require_idle as mapping_idle
+from factory_console_map_service import MappingService, lidar_status
 from console_manual import ManualSupervisor,ManualWorker
 
 PROJECT = Path('/home/ysc/lite3_patrol_project/console_v2')
 LEGACY_PROJECT = Path('/home/ysc/lite3_patrol_project')
 FACTORY = Path('/home/ysc/lite_cog_ros2')
 READ_ONLY_MANUAL={'ping','cancel','select_map','verify_map','refresh_mapping','manual_drive','manual_disable'}
+
+
+def factory_mapping_pid(programs, factory=FACTORY):
+    executable = Path(factory) / 'slam/install/faster_lio/lib/faster_lio/run_mapping_online'
+    return next((pid for pid, args in programs if args and Path(args[0]) == executable), None)
 
 
 def factory_process_status(factory=FACTORY, programs=None):
@@ -78,12 +103,15 @@ class Jobs:
         from console_runtime import factory_child_environment
         if self.active(kind):
             raise RuntimeError('本界面已启动此组件，请勿重复启动')
+        mapping_child = kind=='mapping' or marker=='start_livox.sh'
+        if mapping_child and not SSH_ENV:
+            raise RuntimeError('缺少 SSH 初始环境，拒绝继承导航工作区')
         log = (Path(job)/(kind+'.log')).open('ab', buffering=0)
         try:
             launcher=['/usr/bin/python3','-c','import os,signal,sys;signal.pthread_sigmask(signal.SIG_UNBLOCK,[signal.SIGINT,signal.SIGTERM]);os.execvpe(sys.argv[1],sys.argv[1:],os.environ)']
             child = subprocess.Popen(launcher+command, stdout=log, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, start_new_session=True,
-                                     env=factory_child_environment(ROS_LOG_DIR=str(Path(job)/'ros_logs')))
+                                     env=SSH_ENV if mapping_child else factory_child_environment(ROS_LOG_DIR=str(Path(job)/'ros_logs')))
         finally:
             log.close()
         self.records[kind] = {'pid': child.pid, 'start': process_start(child.pid),
@@ -96,6 +124,43 @@ class Jobs:
             os.kill(self.records[kind]['pid'], signal.SIGINT)
             return True
         return False
+
+
+def mapping_sensors(node, jobs, status, programs):
+    drivers = [p for p in programs if p and Path(p[0]).name=='livox_ros_driver2_node']
+    if len(drivers)>1 or bool(drivers)==status.startswith('未发现'):
+        raise ValueError('雷达进程变化或重复，请核查')
+    imu = [p for p in programs if p and Path(p[0]).name=='jetson2motion']
+    if (len(imu)!=1 or FACTORY/'transfer' not in Path(imu[0][0]).parents
+            or [i.node_name for i in node.get_publishers_info_by_topic('/imu/data')] != ['motion_receiver']):
+        raise ValueError('请检查唯一的原厂 motion_receiver 和 /imu/data')
+    lidar = [i.node_name for i in node.get_publishers_info_by_topic('/rslidar_points')]
+    if status.startswith('未发现'):
+        if lidar or any(Path(arg).name in ('msg_MID360_launch.py','start_livox.sh') for p in programs for arg in p):
+            raise ValueError('雷达正在启动或存在其他发布者，请稍后重试')
+    elif status != '原厂雷达驱动运行中' or lidar != ['livox_lidar_publisher']:
+        raise ValueError('请检查唯一的原厂 Mid-360 发布者')
+    if status.startswith('未发现') and not jobs.active('lidar'):
+        directory = FACTORY/'system/scripts/lidar'
+        job = Path(tempfile.mkdtemp(prefix='factory_console_lidar_', dir=str(PROJECT/'results')))
+        command = ['bash','-lc','source /opt/ros/foxy/setup.bash && cd "$1" && exec ./start_livox.sh','factory-lidar',str(directory)]
+        entry = jobs.spawn('lidar', command, job, 'start_livox.sh')
+        named.write_record(job/'driver.json', dict(entry, command=command))
+
+
+def inputs_ready(node, samples, now):
+    for key, topic, publisher, msg_type, age in (
+        ('lidar','/rslidar_points','livox_lidar_publisher','sensor_msgs/msg/PointCloud2',2),
+        ('imu','/imu/data','motion_receiver','sensor_msgs/msg/Imu',1)):
+        endpoints = node.get_publishers_info_by_topic(topic)
+        if [(e.node_name,e.topic_type) for e in endpoints] != [(publisher,msg_type)]:
+            return False
+        pair = samples[key]
+        if len(pair)!=2 or pair[0][0]>=pair[1][0] or now-pair[0][1]>age:
+            return False
+        if not pair[1][2] or pair[0][2]!=pair[1][2] or (key=='imu' and pair[1][2]!='base_link'):
+            return False
+    return True
 
 
 def run():
@@ -127,8 +192,12 @@ def run():
     rclpy.init(args=[])
     node = rclpy.create_node('lite3_factory_desktop_adapter')
     jobs = Jobs(PROJECT)
+    lidar_state = [lidar_status(FACTORY)]
+    window = diag.Window()
+    observer = diag.cache(os.getpid())
     mapping = MappingService(PROJECT, FACTORY, jobs)
-    mapping_state = [{**mapping.snapshot(), 'start_supported': True, 'reason': '独立保存目录；原厂 Faster-LIO 算法及原地图保持不变'}]
+    mapping_state = [{**mapping.snapshot(), 'start_supported': True, 'reason': '先备份默认 PCD，再由原厂 Faster-LIO 写入'}]
+    native_mapping = [None]
     sensor_seen, sensor_stamp = {'lidar': 0., 'imu': 0.}, {'lidar': 0, 'imu': 0}
     incoming = queue.Queue(maxsize=16)
     stopping = threading.Event()
@@ -267,8 +336,20 @@ def run():
         step = max(1, math.ceil(len(message.poses)/1000))
         paths[0] = [[p.pose.position.x, p.pose.position.y] for p in message.poses[::step]]
 
+    samples = {'lidar': [], 'imu': []}
+
     def sensor_received(kind, message):
+        # The warm-up observer never rewrites navigation freshness evidence.
         stamp = message.header.stamp.sec*1000000000+message.header.stamp.nanosec
+        if window.receive(kind,message,time.monotonic()):
+            samples[kind] = samples[kind][-1:] + [(stamp,time.monotonic(),message.header.frame_id)]
+        else:
+            samples[kind].clear()
+        if kind=='imu' and not all(math.isfinite(value) for vector in
+                (message.angular_velocity,message.linear_acceleration)
+                for value in (vector.x,vector.y,vector.z)):
+            sensor_seen[kind]=0.
+            return
         if stamp > sensor_stamp[kind] and (kind != 'lidar' or message.width*message.height > 0):
             sensor_stamp[kind], sensor_seen[kind] = stamp, time.monotonic()
 
@@ -311,19 +392,57 @@ def run():
     node.create_subscription(PointCloud2,'/cloud_registered',
         lambda m:display_cloud(m,'mapping','/cloud_registered'),input_qos)
     trace_seen=[-1e9]
-    def mapping_path_received(message):
+    path_seen=[-1e9]
+    def mapping_path_received(message, topic="/path"):
         now=time.monotonic()
+        if topic=='/path':
+            path_seen[0]=now
+        elif now-path_seen[0]<2:
+            return
         if now-trace_seen[0]<.4:return
         trace_seen[0]=now
         try:
             packet=mapping_trace_packet(message)
+            packet["topic"]=topic
             if not sensor_stamp_fresh(packet['stamp_ns'],sensor_stamp['lidar'],sensor_seen['lidar'],now):
                 raise ValueError('建图轨迹与新鲜雷达时间基准不匹配或数据已过期')
             emit(packet,key='mapping_trace')
-            cloud_status['mapping_trace']={'ok':True,'frame':packet['frame'],'topic':'/path'}
+            cloud_status['mapping_trace']={'ok':True,'frame':packet['frame'],'topic':topic}
         except Exception as error:
             cloud_status['mapping_trace']={'ok':False,'message':str(error)}
     node.create_subscription(NavPath,'/path',mapping_path_received,input_qos)
+    from nav_msgs.msg import Odometry
+    from geometry_msgs.msg import PoseStamped
+    from types import SimpleNamespace
+    odom = SimpleNamespace(job=None,poses=[],header=None)
+    def odometry_received(msg):
+        batch = mapping_state[0]
+        job = batch.get('job') if batch.get('phase') == 'mapping' and batch.get('active') else native_mapping[0]
+        if job is None:
+            return
+        if odom.job != job:
+            odom.poses.clear()
+            odom.job = job
+        odom.header = msg.header
+        odom.poses.append(PoseStamped(header=msg.header, pose=msg.pose.pose))
+        if len(odom.poses) > 4096:
+            odom.poses = odom.poses[:2048:2]+odom.poses[2048:]
+        mapping_path_received(odom,'/Odometry')
+    node.create_subscription(Odometry,'/Odometry',odometry_received,input_qos)
+
+    def stable(status):
+        state = window.check(node,diag.processes(FACTORY),time.monotonic())
+        if not SSH_ENV or status!='原厂雷达驱动运行中' or not state['ready']:
+            raise ValueError('传感器数据未就绪或 SSH 原环境不可用')
+        return dict(state,observer_pid=os.getpid())
+
+    def sensors(status):
+        programs = [read_args(p) for p in Path('/proc').iterdir() if p.name.isdigit()]
+        try:
+            mapping_sensors(node,jobs,status,programs)
+        except ValueError as error:
+            raise ValueError('SENSOR_CHECK_FAILED · '+str(error)) from error
+
     node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status', status_received,
         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
@@ -331,11 +450,19 @@ def run():
     node.create_subscription(ScanMatchingStatus,'/status',lambda m:localization.matching_received(m.has_converged,float(m.matching_error),float(m.inlier_fraction)),input_qos)
 
     def matched():
-        return bool(actual_map[0] and same_grid(selected['map'], actual_map[0]['descriptor'])
-                    and runtime_pcd[0]==str(FACTORY/'system/map'/(selected['name']+'.pcd')))
+        if not selected['name'] or not actual_map[0] or not same_grid(selected['map'], actual_map[0]['descriptor']):
+            return False
+        try:
+            return runtime_pcd[0]==str(named.map_file_paths(FACTORY,selected['name'])['pcd'])
+        except (OSError, ValueError):
+            return False
+
+    def mapping_protects_maps():
+        return (jobs.active('mapping') or native_mapping[0] is not None
+                or next((FACTORY/'system').glob('map_hold_*'), None) is not None)
 
     def require_navigation(command):
-        if jobs.active('mapping'):
+        if mapping_protects_maps():
             raise ValueError('原厂建图或保存尚未结束，请勿同时导航')
         if command.get('operator_confirmed') is not True:
             raise ValueError('请人工核对定位、现场净空及遥控器自主模式')
@@ -410,7 +537,7 @@ def run():
         # flow. No new mux, bypass UDP sender or changes to factory nodes.
         if not navigation_observation(jobs.active('navigation'))['idle']:
             raise ValueError('原厂导航或巡航仍在运行，请等待取消及进程退出')
-        if jobs.active('mapping'):raise ValueError('建图中不启用键盘接管')
+        if mapping_protects_maps():raise ValueError('建图中不启用键盘接管')
         others=other_velocity_publishers()
         if others:raise ValueError('仍检测到速度发布者：'+', '.join(sorted(set(others))))
         subscriptions=node.get_subscriptions_info_by_topic('/cmd_vel')
@@ -458,7 +585,7 @@ def run():
             selected['map'] = command['map']
             reply(command, True, '只选择地图；未启动或切换机载导航')
         elif operation == 'refresh_mapping':
-            mapping_state[0] = {**mapping.snapshot(), 'start_supported': True, 'reason': '独立保存目录；原厂 Faster-LIO 算法及原地图保持不变'}
+            mapping_state[0] = {**mapping.snapshot(), 'start_supported': True, 'reason': '先备份默认 PCD，再由原厂 Faster-LIO 写入'}
             reply(command, True, '已读取原厂建图记录', mapping=mapping_state[0])
         elif operation == 'verify_map':
             if verification_busy[0]:
@@ -477,9 +604,15 @@ def run():
                 try:
                     import hashlib
                     result = {}
+                    missing = []
                     identities = {}
-                    for suffix in ('pcd','pgm','yaml'):
-                        path = FACTORY/'system/map'/(selected_name+'.'+suffix)
+                    paths = named.map_file_paths(FACTORY,selected_name)
+                    for suffix,path in paths.items():
+                        if path.is_symlink():
+                            raise ValueError('机载地图含符号链接，拒绝自动补齐')
+                        if not path.exists():
+                            missing.append(suffix)
+                            continue
                         before = path.stat()
                         digest = hashlib.sha256()
                         with path.open('rb') as stream:
@@ -492,6 +625,16 @@ def run():
                         identities[str(path)] = (after.st_size,after.st_mtime_ns)
                     if selected['name'] != selected_name:
                         raise ValueError('核验时所选地图发生变化，请重试')
+                    conflicts = [k for k,v in result.items() if v!=expected[k]]
+                    if conflicts:
+                        reply(command,False,'机载同名文件内容不同，拒绝覆盖 '+', '.join(conflicts))
+                        return
+                    if missing:
+                        if paths['pcd'].parent == FACTORY/'system/map':
+                            reply(command,False,'机载缺少 '+', '.join(missing),missing=missing)
+                        else:
+                            reply(command,False,'机载独立地图目录缺少 '+', '.join(missing))
+                        return
                     ok = result == expected
                     verified_files[0] = identities if ok else {}
                     files_verified[0] = ok
@@ -504,7 +647,7 @@ def run():
         elif operation == 'prepare_navigation':
             if navigation_stop[0]['phase']=='stopping':raise ValueError('正在等待原厂导航进程退出，请勿重复加载')
             if not files_verified[0]:raise ValueError('请先核验所选地图三件套')
-            if jobs.active('mapping') or jobs.active('task') or remote_goals[0] or goal_pending[0]:raise ValueError('请先结束建图或当前任务')
+            if mapping_protects_maps() or jobs.active('task') or remote_goals[0] or goal_pending[0]:raise ValueError('请先结束建图或当前任务')
             if factory_runtime[0]:
                 if not matched():raise ValueError('正在运行其他地图；请先结束当前导航，再加载所选地图')
                 reply(command,True,'原厂导航已加载当前地图；请设置初始位姿')
@@ -515,18 +658,35 @@ def run():
                 navigation_runtime[0]['idle']=False
                 navigation_stop[0]={'phase':'idle'}
                 reply(command,True,'已请求加载所选地图与原厂定位导航；不下发导航目标',job=entry)
-        elif operation == 'start_mapping':
-            if remote_goals[0] or goal_pending[0] or jobs.active('task') or factory_runtime[0]:raise ValueError('请先结束当前导航进程，再开始建图')
-            named.require_idle()
-            ensure_lidar(FACTORY,PROJECT,jobs,[read_args(p) for p in Path('/proc').iterdir() if p.name.isdigit()])
-            if not (time.monotonic()-sensor_seen['lidar']<2 and time.monotonic()-sensor_seen['imu']<1):
-                raise ValueError('已准备原厂传感器；等待雷达与 IMU 数据就绪后，再次点击开始建图')
-            entry=mapping.start(command['name'],command.get('operator_confirmed'),time_sync[0],True,True)
-            reply(command,True,'正在准备原厂建图，请保持静止，等待点云和轨迹检查',job=entry)
+        elif operation in ('prepare_mapping','start_mapping'):
+            if (remote_goals[0] or goal_pending[0] or jobs.active('task') or external_task_running()
+                    or factory_runtime[0] or not navigation_observation(jobs.active('navigation'))['idle']):
+                raise ValueError('请先结束当前导航或巡航，再开始建图')
+            try:
+                if operation=='prepare_mapping':
+                    if not SSH_ENV or jobs.active('mapping'):
+                        raise ValueError('建图运行中或 SSH 环境不可用')
+                    with named.SessionLock(PROJECT):
+                        named.require_idle()
+                        import factory_isolated_mapping as isolation
+                        isolation.check_conflicts()
+                        isolation.factory_inputs(FACTORY)
+                        sensors(lidar_status(FACTORY))
+                    reply(command,True,'已请求准备原厂雷达，等待连续数据')
+                    return
+                stable(lidar_status(FACTORY))
+                entry = mapping.start(command['name'], command.get('operator_confirmed'), stable)
+            except (ValueError, RuntimeError, OSError) as error:
+                reply(command, False, '建图检查失败 · '+str(error))
+                return
+            mapping_state[0] = mapping.snapshot()
+            reply(command, True, '已请求原厂建图，正在准备；请保持机器人静止，直到界面提示可以开始移动',
+                  job=entry)
         elif operation == 'stop_mapping':
-            reply(command,True,'正在正常退出 Faster-LIO 并保存 PCD；请等待完成',mapping=mapping.stop())
+            mapping_state[0] = mapping.stop()
+            reply(command, True, '正在正常退出 Faster-LIO 并保存 PCD，请等待完成', mapping=mapping_state[0])
         elif operation == 'initialpose':
-            if not files_verified[0] or jobs.active('mapping') or not factory_runtime[0] or not matched() or jobs.active('task') or remote_goals[0] or goal_pending[0]:
+            if not files_verified[0] or mapping_protects_maps() or not factory_runtime[0] or not matched() or jobs.active('task') or remote_goals[0] or goal_pending[0]:
                 raise ValueError('请先匹配地图并取消现有导航/巡航')
             p = validate_map_point(command['point'], actual_map[0])
             m = PoseWithCovarianceStamped()
@@ -690,6 +850,23 @@ def run():
                 reply(command, False, '原厂 Task 尚未退出；请遥控接管，未声称已经停止')
     def report():
         now = time.monotonic()
+        observation = window.check(node,diag.processes(FACTORY),now)
+        try:
+            diag.write(observer,dict(mono=now,status=observation,
+                **{k:[r for r in q if now-r[0]<=6] for k,q in window.rows.items()}))
+        except OSError:
+            observation.update(cache_error=True,ready=False,last_reason='外部观测缓存不可写，请检查 /dev/shm')
+        if mapping_state[0].get('active'):
+            mapping_state[0].update(mapping.snapshot())
+            if mapping_state[0].get('phase') in ('checking','sensors_ready') and observation['ready'] and inputs_ready(node, samples, now):
+                marker = Path(mapping_state[0]['job'])/'inputs.ready'
+                expected = diag.read(marker.parent/'mapping/sensor_snapshot.json')
+                if expected.get('identity')==observation['identity']:
+                    atomic_json(marker, samples)
+                else:
+                    marker.unlink(missing_ok=True)
+            elif mapping_state[0].get('phase') in ('checking','sensors_ready'):
+                (Path(mapping_state[0]['job'])/'inputs.ready').unlink(missing_ok=True)
         task_external=external_task_running()
         for filename, identity in verified_files[0].items():
             try:
@@ -713,12 +890,16 @@ def run():
               'battery_topics': battery_topics,
               'goal': goal_summary[0], 'path': paths[0], 'time_synchronized': time_sync[0],
               'factory_runtime': factory_runtime[0], 'factory_runtime_reason': factory_runtime[1],
-              'mapping': mapping_state[0],
-              'mapping_inputs': {k: now-v < (2 if k == 'lidar' else 1) for k, v in sensor_seen.items()},
+              'mapping': mapping_state[0], 'mapping_native': native_mapping[0] is not None,
+              'mapping_lidar': lidar_state[0], 'motion_receiver': 'motion_receiver' in node.get_node_names(),
+              'sensor_window':observation, 'mapping_inputs': {k: now-v < (2 if k == 'lidar' else 1) for k, v in sensor_seen.items()},
               'jobs': jobs.records, 'queue': tx.snapshot()})
 
     def discover():
-        factory_runtime[:] = factory_process_status(FACTORY)
+        programs = [(p.name, read_args(p)) for p in Path('/proc').iterdir() if p.name.isdigit()]
+        native_mapping[0] = factory_mapping_pid(programs)
+        lidar_state[0] = lidar_status(FACTORY)
+        factory_runtime[:] = factory_process_status(FACTORY, [args for _, args in programs])
         navigation_runtime[0]=navigation_observation(jobs.active('navigation'))
         if navigation_runtime[0]['idle']:
             if goal_pending[0] or remote_goals[0]:goal_generation[0]+=1
@@ -735,7 +916,7 @@ def run():
             if navigation_stop[0]['phase']=='stopping':navigation_stop[0]={'phase':'complete'}
         elif navigation_stop[0]['phase']=='stopping' and time.monotonic()-navigation_stop[0]['started']>20:
             navigation_stop[0]={'phase':'timeout','reason':'20秒后仍有导航进程，未强制结束；请检查机载日志'}
-        mapping_state[0] = {**mapping.snapshot(), 'start_supported': True, 'reason': '独立保存目录；原厂 Faster-LIO 算法及原地图保持不变'}
+        mapping_state[0] = {**mapping.snapshot(), 'start_supported': True, 'reason': '先备份默认 PCD，再由原厂 Faster-LIO 写入'}
         try:
             time_sync[0] = subprocess.run(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1).stdout.strip() == 'yes'
@@ -773,6 +954,7 @@ def run():
         stopping.set()
         manual_thread.join(timeout=2)
         manual.close()
+        observer.unlink(missing_ok=True)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

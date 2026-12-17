@@ -11,7 +11,8 @@ import subprocess
 import time
 import uuid
 
-from settings import ROOT
+from settings import ROOT, read_config
+import socket
 
 RUNTIME=ROOT/'results/runtime.json'
 
@@ -61,12 +62,29 @@ def stop(data):
     print('Vision detector stopped normally. '+data['run_dir'])
 
 
+def ensure_relay():
+    port=read_config()['relay_port']
+    def up():
+        try:
+            with socket.create_connection(('127.0.0.1',port),timeout=.5) as conn:
+                conn.sendall(b'L3PNG')
+                return conn.recv(6,socket.MSG_WAITALL)==b'L3PONG'
+        except OSError:return False
+    if up():return
+    with open(ROOT/'logs/relay.log','ab') as log:
+        p=subprocess.Popen(['/usr/bin/python3','-Bu',str(ROOT/'scripts/relay.py')],
+            stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+    for _ in range(50):
+        if up():return
+        if p.poll() is not None:break
+        time.sleep(.1)
+    raise SystemExit('RTSP relay unavailable; inspect logs/relay.log')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['start','ensure','set-fps','stop','status'])
-    p.add_argument('--config')
+    p.add_argument('command',choices=['start','ensure','set-fps','stop','status','relay'])
     p.add_argument('--fps',type=float)
-    p.add_argument('--mode',choices=['raw','infer','draw','http'],default='http')
     p.add_argument('--duration',type=float,default=0)
     p.add_argument('--startup-timeout',type=float,default=120,help='Allow cold CUDA/engine initialization without premature termination')
     p.add_argument('--name',help='Optional run directory name')
@@ -86,6 +104,9 @@ def main():
                 if path.exists():print(path.read_text())
             return
         if a.command=='set-fps':change_fps(data,a.fps);return
+        if a.command in ('start','ensure','relay'):
+            ensure_relay()
+            if a.command=='relay':return
         if data and alive(data):
             if a.command=='ensure':
                 if a.fps is not None:change_fps(data,a.fps)
@@ -99,8 +120,7 @@ def main():
         if directory.exists():raise SystemExit('Run directory already exists; use a new --name')
         directory.mkdir();run_id=uuid.uuid4().hex
         args=['bash',str(ROOT/'deployment/run_detector.sh'),'--run-dir',str(directory),'--run-id',run_id,
-              '--duration',str(a.duration),'--mode',a.mode]
-        if a.config:args+=['--config',str(Path(a.config).resolve())]
+              '--duration',str(a.duration)]
         if a.fps is not None:args+=['--fps',str(a.fps)]
         console=ROOT/'logs'/(name+'.log')
         with open(str(console),'ab',buffering=0) as log:
