@@ -116,6 +116,22 @@ def ros_env():
     return env
 
 
+def publish_until(h, publish_fn, status_topic, wanted_states, max_seconds=12.0, rate_hz=3.0):
+    wanted = set(wanted_states)
+    t0 = time.time()
+    next_pub = t0
+    while time.time() - t0 < max_seconds:
+        if time.time() >= next_pub:
+            publish_fn()
+            next_pub = time.time() + 1.0 / rate_hz
+        rclpy.spin_once(h.node, timeout_sec=0.05)
+        msgs = h.markers.get(status_topic, [])
+        if msgs and msgs[-1].get('state') in wanted:
+            return msgs[-1]
+    msgs = h.markers.get(status_topic, [])
+    return msgs[-1] if msgs else None
+
+
 def start_node(params, log_path):
     cmd = ['ros2', 'run', 'rtk_stage1', 'rtk_pose_initializer', '--ros-args']
     for key, value in params.items():
@@ -147,7 +163,7 @@ def stop_node(proc, log):
         pass
 
 
-def wait_for_state(h, status_topic, wanted_states, timeout=12.0):
+def wait_for_state(h, status_topic, wanted_states, timeout=30.0):
     wanted = set(wanted_states)
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -158,7 +174,7 @@ def wait_for_state(h, status_topic, wanted_states, timeout=12.0):
     return None
 
 
-def wait_for_any_status(h, status_topic, timeout=15.0):
+def wait_for_any_status(h, status_topic, timeout=30.0):
     t0 = time.time()
     while time.time() - t0 < timeout:
         rclpy.spin_once(h.node, timeout_sec=0.05)
@@ -193,14 +209,14 @@ def main():
                position_covariance=[0.001, 0, 0, 0, 0.001, 0, 0, 0, 0.002],
                position_covariance_type=2)
     heading = dict(schema_version='rtk-stage1/gnss_heading/1', valid=True,
-                   heading_deg=heading_deg, heading_std_deg=0.5, baseline_length_m=0.5,
+                   heading_deg=heading_deg, heading_std_deg=18.6, baseline_length_m=0.085,
                    solution_status='SOL_COMPUTED', solution_type='NARROW_INT',
                    heading_definition='clockwise_true_north_ANT1_to_ANT2',
                    data_source=DATA_SOURCE_SIMULATION, georeference_eligible=False)
     status = dict(schema_version='rtk-stage1/gnss_status/1', fix_type='RTK_FIXED', gga_quality=4,
                   position_valid=True, gnss_time=format_iso_utc(gnss_epoch),
                   data_source=DATA_SOURCE_SIMULATION, georeference_eligible=False)
-    bad_heading = dict(heading, heading_std_deg=12.2, baseline_length_m=0.08)
+    bad_heading = dict(heading, heading_std_deg=45.0, baseline_length_m=0.03)
 
     node_map_id = doc.get('map_id') or args.map_id
     rclpy.init()
@@ -221,20 +237,28 @@ def main():
             required_consecutive_fixes=1, confirm_ndt=False, max_fix_age_s=5.0,
             max_heading_age_s=5.0), log1)
         procs.append((proc, fh))
-        wait_for_any_status(h, status_topic, timeout=15.0)
+        wait_for_any_status(h, status_topic, timeout=30.0)
         h.spin_for(0.5)
-        # publish synthetic RTK for 4 s
+        # publish synthetic RTK until pose published (robust under heavy CPU load)
         def pub():
             h.publish_fix(fix)
             h.publish_heading(heading)
             h.publish_status(status)
-        h.spin_for(4.0, pub, 2.0)
+        publish_until(h, pub, status_topic,
+                      ('POSE_PUBLISHED', 'REFUSED_HEADING', 'REFUSED_FIX', 'REFUSED_GEOREFERENCE'),
+                      max_seconds=15.0, rate_hz=3.0)
+        h.spin_for(0.5, pub, 2.0)
         poses = h.markers.get(pose_topic, [])
         states = [m.get('state') for m in h.markers.get(status_topic, [])]
+        last_status = h.markers.get(status_topic, [])[-1] if h.markers.get(status_topic) else {}
         result1 = dict(
             status_states=states,
             pose_messages_received=len(poses),
             pose_published_state=('POSE_PUBLISHED' in states),
+            yaw_source=last_status.get('yaw_source'),
+            heading_mode=last_status.get('heading_mode'),
+            warnings=last_status.get('warnings'),
+            assumptions=last_status.get('assumptions'),
         )
         if poses:
             p = poses[-1]
@@ -269,7 +293,7 @@ def main():
             initialpose_topic=po_topic, status_topic=st_topic,
             required_consecutive_fixes=1, confirm_ndt=False), log2)
         procs.append((proc, fh))
-        st = wait_for_state(h, st_topic, ('REFUSED_GEOREFERENCE',), timeout=15.0)
+        st = wait_for_state(h, st_topic, ('REFUSED_GEOREFERENCE',), timeout=30.0)
         h.spin_for(1.0, pub, 2.0)
         rec = dict(
             final_state=(st or {}).get('state') if st else (h.markers[st_topic][-1].get('state') if h.markers[st_topic] else None),
@@ -299,7 +323,7 @@ def main():
             initialpose_topic=po_topic, status_topic=st_topic,
             required_consecutive_fixes=1, confirm_ndt=False), log3)
         procs.append((proc, fh))
-        st = wait_for_state(h, st_topic, ('REFUSED_GEOREFERENCE',), timeout=15.0)
+        st = wait_for_state(h, st_topic, ('REFUSED_GEOREFERENCE',), timeout=30.0)
         rec = dict(final_state=(st or {}).get('state') if st else None,
                    reasons=(st or {}).get('reasons', []) if st else [],
                    pose_messages_received=len(h.markers.get(po_topic, [])))
@@ -318,16 +342,15 @@ def main():
             extrinsics_file=str(ext_sim), pcd_file=str(pcd_file),
             test_mode=True, allow_simulation_test=True,
             initialpose_topic=po_topic, status_topic=st_topic,
-            required_consecutive_fixes=1, confirm_ndt=False,
-            heading_max_std_deg=5.0, heading_min_baseline_m=0.2), log4)
+            required_consecutive_fixes=1, confirm_ndt=False), log4)
         procs.append((proc, fh))
-        wait_for_any_status(h, st_topic, timeout=15.0)
+        wait_for_any_status(h, st_topic, timeout=30.0)
         def pub_bad():
             h.publish_fix(fix)
             h.publish_heading(bad_heading)
             h.publish_status(status)
-        h.spin_for(4.0, pub_bad, 2.0)
-        rclpy.spin_once(h.node, timeout_sec=0.3)
+        publish_until(h, pub_bad, st_topic, ('REFUSED_HEADING', 'POSE_PUBLISHED'),
+                      max_seconds=12.0, rate_hz=3.0)
         st = None
         for m in h.markers.get(st_topic, []):
             if m.get('state') == 'REFUSED_HEADING':
@@ -343,6 +366,87 @@ def main():
         stop_node(proc, fh)
         procs.remove((proc, fh))
 
+        # Case 6: production-mode fixture with assumed-zero extrinsics (user scenario:
+        # unmeasured extrinsics + noisy short-baseline heading accepted with warnings)
+        fixture_geo = copy.deepcopy(doc)
+        fixture_geo.update(status='VALID', valid=True, valid_for_simulation_test=False,
+                           simulation_only=False, data_source='REAL_MAPPING_SESSION',
+                           mapping_session='isolated_assumed_fixture', outdoor_session=True,
+                           georeference_eligible=True, rejection_reasons=[],
+                           assumptions=['extrinsics_confirmed_false',
+                                        'primary_antenna_offset_assumed_zero',
+                                        'lio_body_to_base_link_assumed_identity',
+                                        'dual_antenna_yaw_offset_assumed_zero'],
+                           warnings=['extrinsics_unconfirmed_using_assumed_zero_offsets'],
+                           strict_validation=False)
+        fixture_geo['extrinsics'] = dict(fixture_geo.get('extrinsics') or {})
+        fixture_geo['extrinsics'].update({
+            'status': 'ASSUMED_ZERO_UNCONFIRMED', 'assumed_zero': True, 'confirmed': False,
+            'simulation_only': False,
+            'primary_antenna_offset_base_link_m': [0.0, 0.0, 0.0],
+            'lio_body_in_base_link': {'translation_m': [0.0, 0.0, 0.0],
+                                      'rotation_xyzw': [0.0, 0.0, 0.0, 1.0]},
+            'baseline_yaw_offset_deg': 0.0,
+            'assumptions': ['primary_antenna_offset_assumed_zero',
+                            'lio_body_to_base_link_assumed_identity',
+                            'dual_antenna_yaw_offset_assumed_zero'],
+            'warnings': ['extrinsics_unconfirmed_using_assumed_zero_offsets'],
+        })
+        fixture_file = out / 'assumed_extrinsics_georeference.yaml'
+        geo_mod.write_georeference_yaml(fixture_geo, fixture_file)
+        template_ext = ROOT / 'rtk_stage1' / 'config' / 'gnss_extrinsics.yaml'
+        st_topic = '/rtk_stage1_test/assumed_extrinsics_status'
+        po_topic = '/rtk_stage1_test/assumed_extrinsics_initialpose'
+        h.subscribe_case(st_topic, po_topic)
+        log6 = out / 'node_assumed_extrinsics.log'
+        proc, fh = start_node(dict(
+            map_id=node_map_id, georeference_file=str(fixture_file),
+            extrinsics_file=str(template_ext), pcd_file=str(pcd_file),
+            test_mode=False, allow_simulation_test=False,
+            initialpose_topic=po_topic, status_topic=st_topic,
+            required_consecutive_fixes=1, confirm_ndt=False), log6)
+        procs.append((proc, fh))
+        wait_for_any_status(h, st_topic, timeout=30.0)
+        fixture_status = dict(status, data_source='REAL_MAPPING_SESSION')
+        def pub_assumed():
+            h.publish_fix(fix)
+            h.publish_heading(heading)
+            h.publish_status(fixture_status)
+        publish_until(h, pub_assumed, st_topic,
+                      ('POSE_PUBLISHED', 'REFUSED_HEADING', 'REFUSED_FIX', 'REFUSED_GEOREFERENCE'),
+                      max_seconds=15.0, rate_hz=3.0)
+        h.spin_for(0.5, pub_assumed, 2.0)
+        poses6 = h.markers.get(po_topic, [])
+        states6 = [m.get('state') for m in h.markers.get(st_topic, [])]
+        last6 = h.markers.get(st_topic, [])[-1] if h.markers.get(st_topic) else {}
+        rec6 = dict(
+            status_states=states6,
+            pose_messages_received=len(poses6),
+            pose_published_state=('POSE_PUBLISHED' in states6),
+            yaw_source=last6.get('yaw_source'),
+            heading_mode=last6.get('heading_mode'),
+            extrinsics_status=last6.get('extrinsics_status'),
+            extrinsics_assumed_zero=last6.get('extrinsics_assumed_zero'),
+            warnings=last6.get('warnings'),
+            assumptions=last6.get('assumptions'),
+        )
+        if poses6:
+            p6 = poses6[-1]
+            rec6['header_frame_id'] = p6['header']['frame_id']
+            rec6['covariance_is_finite'] = bool(all(math.isfinite(v) for v in p6['covariance']))
+            # assumed zero lever arm vs simulation lever-arm truth: allow larger tolerance
+            rec6['position_map'] = p6['position']
+            rec6['position_error_vs_truth_m'] = float(np.linalg.norm(
+                np.asarray(p6['position'], dtype=float) - p_map_true))
+        rec6['ok'] = bool(rec6['pose_published_state'] and rec6['pose_messages_received'] == 1
+                          and rec6.get('header_frame_id') == 'map'
+                          and rec6.get('extrinsics_assumed_zero') is True
+                          and rec6.get('yaw_source') == 'dual_antenna_heading'
+                          and rec6.get('covariance_is_finite'))
+        results['production_assumed_extrinsics_noisy_heading'] = rec6
+        stop_node(proc, fh)
+        procs.remove((proc, fh))
+
         # Case 5: test_mode refuses production /initialpose topic
         st_topic = '/rtk_stage1_test/config_guard_status'
         h.subscribe_case(st_topic, '/rtk_stage1_test/config_guard_initialpose')
@@ -354,7 +458,7 @@ def main():
             initialpose_topic='/initialpose', status_topic=st_topic,
             confirm_ndt=False), log5)
         procs.append((proc, fh))
-        st = wait_for_state(h, st_topic, ('REFUSED_CONFIG',), timeout=15.0)
+        st = wait_for_state(h, st_topic, ('REFUSED_CONFIG',), timeout=30.0)
         rec = dict(final_state=(st or {}).get('state') if st else None,
                    reasons=(st or {}).get('reasons', []) if st else [])
         rec['ok'] = bool(rec['final_state'] == 'REFUSED_CONFIG')

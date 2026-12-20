@@ -88,33 +88,96 @@ def extrinsics_status(extr):
                 reasons=([] if real_usable else reasons))
 
 
-def get_transforms(extr, allow_simulation=False):
+def get_transforms(extr, allow_simulation=False, allow_assumed=False):
     """Return numeric extrinsics or raise ExtrinsicsError.
 
     body_in_base_link is the pose of the LIO body frame expressed in base_link:
       p_base = R_base_body * p_body + t_base_body
     primary_antenna.translation_m is the antenna phase center in base_link.
+
+    allow_assumed=True (practical default for constrained hardware): if the
+    extrinsics are UNCONFIRMED/incomplete, explicit zero-offset assumptions are
+    used and flagged (assumed_zero=True) instead of refusing. No measured values
+    are fabricated; supplied numeric fields are still honored.
     """
     st = extrinsics_status(extr)
+    assumed_zero = False
+    missing_fields = []
     if st['simulation_only']:
         if not allow_simulation:
             raise ExtrinsicsError('simulation extrinsics are not allowed for production use')
         if not st['usable_for_simulation']:
             raise ExtrinsicsError('simulation extrinsics incomplete: ' + ','.join(st['reasons']))
     elif not st['usable_for_real_mapping']:
-        raise ExtrinsicsError('extrinsics UNCONFIRMED/incomplete: ' + ','.join(st['reasons']))
-    primary = extr['primary_antenna']
-    lio = extr['lio_body_to_base_link']
-    dual = extr['dual_antenna']
+        if not allow_assumed:
+            raise ExtrinsicsError('extrinsics UNCONFIRMED/incomplete: ' + ','.join(st['reasons']))
+        assumed_zero = True
+        missing_fields = list(st['reasons'])
+    primary = extr.get('primary_antenna') or {}
+    lio = extr.get('lio_body_to_base_link') or {}
+    dual = extr.get('dual_antenna') or {}
+    def _vec_or(value, n, default):
+        if _finite_vec(value, n, 'x'):
+            return np.asarray(value, dtype=float)
+        return np.asarray(default, dtype=float)
+    t_antenna = _vec_or(primary.get('translation_m'), 3, [0.0, 0.0, 0.0])
+    t_body = _vec_or(lio.get('translation_m'), 3, [0.0, 0.0, 0.0])
+    if _finite_vec(lio.get('rotation_xyzw'), 4, 'x'):
+        q_body = quat_normalize(lio['rotation_xyzw'])
+    else:
+        q_body = quat_normalize([0.0, 0.0, 0.0, 1.0])
+    offset_val = dual.get('baseline_yaw_offset_deg')
+    offset_missing = True
+    try:
+        if offset_val is not None and math.isfinite(float(offset_val)):
+            offset = float(offset_val)
+            offset_missing = False
+        else:
+            offset = 0.0
+    except (TypeError, ValueError):
+        offset = 0.0
+    if _finite_vec(primary.get('uncertainty_m'), 3, 'u'):
+        ant_unc = np.asarray(primary['uncertainty_m'], dtype=float).reshape(3)
+    elif assumed_zero:
+        ant_unc = None
+    else:
+        ant_unc = None
+    warnings = []
+    assumptions = []
+    if assumed_zero:
+        warnings.append('extrinsics_unconfirmed_using_assumed_or_estimated_offsets')
+        assumptions.append('extrinsics_confirmed_false')
+        if _finite_vec(primary.get('translation_m'), 3, 'x'):
+            assumptions.append('primary_antenna_offset_unconfirmed_from_config')
+        else:
+            assumptions.append('primary_antenna_offset_assumed_zero')
+        if _finite_vec(lio.get('translation_m'), 3, 'x') and _finite_vec(lio.get('rotation_xyzw'), 4, 'x'):
+            assumptions.append('lio_body_to_base_link_unconfirmed_from_config')
+        else:
+            assumptions.append('lio_body_to_base_link_assumed_identity')
+        if offset_missing:
+            assumptions.append('dual_antenna_yaw_offset_assumed_zero')
+        else:
+            assumptions.append('dual_antenna_yaw_offset_unconfirmed_from_config')
+    sources = {
+        'primary_antenna': primary.get('source'),
+        'lio_body_to_base_link': lio.get('source'),
+        'dual_antenna': dual.get('source'),
+    }
     return dict(
         simulation_only=st['simulation_only'],
-        status=st['status'],
-        t_base_antenna=np.asarray(primary['translation_m'], dtype=float).reshape(3),
-        antenna_uncertainty_m=(np.asarray(primary['uncertainty_m'], dtype=float).reshape(3)
-                               if _finite_vec(primary.get('uncertainty_m'), 3, 'u') else None),
-        t_base_body=np.asarray(lio['translation_m'], dtype=float).reshape(3),
-        q_base_body=quat_normalize(lio['rotation_xyzw']),
-        baseline_yaw_offset_deg=float(dual['baseline_yaw_offset_deg']),
+        status=('ASSUMED_ZERO_UNCONFIRMED' if assumed_zero else st['status']),
+        sources=sources,
+        assumed_zero=assumed_zero,
+        unconfirmed=bool(assumed_zero or st['status'] != 'CONFIRMED'),
+        missing_fields=missing_fields,
+        assumptions=assumptions,
+        warnings=warnings,
+        t_base_antenna=t_antenna,
+        antenna_uncertainty_m=ant_unc,
+        t_base_body=t_body,
+        q_base_body=q_body,
+        baseline_yaw_offset_deg=offset,
         baseline_length_m=(float(dual['antenna1_to_antenna2_baseline_m'])
                            if dual.get('antenna1_to_antenna2_baseline_m') is not None else None),
     )

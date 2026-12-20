@@ -3,24 +3,44 @@ status: UNCONFIRMED
 simulation_only: false
 base_link_frame: base_link
 lio_body_frame: body
-# base_link -> GNSS primary antenna phase center; must be measured on the real robot.
+# Estimated (NOT surveyed) RTK primary antenna position in base_link.
+# Reference: official calibrated Lite3 Mid-360 mounting extrinsic from the factory
+# MID360_config.json (driver extrinsic_parameter: x=187mm, y=0mm, z=400mm, pitch=18deg,
+# also recorded in project visual_initialization.yaml as t=(.187,0,.400)m).
+# Operator estimate:
+#   move ~20 cm toward the robot rear (base_link x: 0.187 - 0.200 = -0.013 m)
+#   raise ~30 cm above Mid-360       (base_link z: 0.400 + 0.300 =  0.700 m)
+# Uncertainty ~ +/-0.10 m per axis. Values are used in practical/relaxed mode and
+# explicitly flagged unconfirmed in georeference/initializer outputs (NDT must refine).
 primary_antenna:
   frame: base_link
-  translation_m: null
-  uncertainty_m: null
+  translation_m: [-0.013, 0.0, 0.700]
+  uncertainty_m: [0.10, 0.10, 0.10]
   confirmed: false
-# Pose of the Faster-LIO body (IMU) frame expressed in base_link.
+  source: >-
+    Estimated from official Lite3 Mid-360 extrinsic t=(0.187,0,0.400)m
+    (pitch=18deg in MID360_config.json): shifted 0.20 m rearward (-x) and
+    0.30 m upward (+z); not measured/surveyed.
+# Faster-LIO body/IMU frame is published by /imu/data with frame_id=base_link;
+# identity is used as the factory frame relation (unconfirmed by survey).
 lio_body_to_base_link:
-  translation_m: null
-  rotation_xyzw: null
+  translation_m: [0.0, 0.0, 0.0]
+  rotation_xyzw: [0.0, 0.0, 0.0, 1.0]
   confirmed: false
-# UM982 dual-antenna baseline installation.
+  source: "/imu/data header.frame_id=base_link in factory transfer; identity assumed"
+# UM982 dual-antenna baseline: length ~0.08 m observed in RTK snapshots;
+# yaw installation offset relative to robot nose not measured, assumed 0 deg.
 dual_antenna:
-  antenna1_to_antenna2_baseline_m: null
-  # forward_heading_clockwise_from_north = heading_deg + baseline_yaw_offset_deg
-  baseline_yaw_offset_deg: null
+  antenna1_to_antenna2_baseline_m: 0.08
+  baseline_yaw_offset_deg: 0.0
   heading_definition: clockwise_true_north_ANT1_to_ANT2
   confirmed: false
+  source: >-
+    baseline length ~0.08 m from observed RTK heading baseline_length_m;
+    yaw offset assumed 0 deg (unmeasured; noisy heading used only as coarse
+    initial yaw for NDT refinement).
 notes: >-
-  UNCONFIRMED template. Values must be measured on the robot before any real map
-  georeference can become VALID. Not measured in stage 1.
+  UNCONFIRMED estimated extrinsics (not surveyed). Relaxed practical mode allows
+  these values for map georeferencing and RTK initial-pose assistance to NDT;
+  georeference and initializer record assumptions/warnings and inflate covariance.
+  Replace with surveyed values and set confirmed: true / status: CONFIRMED when available.

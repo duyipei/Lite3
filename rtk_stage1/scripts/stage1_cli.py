@@ -1218,6 +1218,393 @@ def cmd_verify_factory(args):
     return 0 if result['ok'] else 1
 
 
+def _sidecar_token_ok(token):
+    return bool(re.fullmatch(r'[A-Za-z0-9_-]{8,64}', str(token or '')))
+
+
+def _sidecar_dir(token, name):
+    return (STAGE1 / 'results' / 'ui_mapping_rtk' / (str(name) + '_' + str(token))).resolve()
+
+
+def _sidecar_state_path(token):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    return STATE_DIR / ('ui_sidecar_' + str(token) + '.json')
+
+
+def _json_print(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _snapshot_summary_for_sidecar():
+    from rtk_stage1 import bridge_core
+    snap_path = Path('/run/lite3-rtk/latest.json')
+    try:
+        snap = json.loads(snap_path.read_text())
+    except Exception as exc:
+        return dict(readable=False, error=str(exc))
+    st = bridge_core.evaluate_snapshot(
+        snap, get_boot_id(), time.monotonic(), time.time(),
+        data_source='REAL_MAPPING_SESSION', mapping_session=None,
+        georeference_eligible=True)
+    return dict(
+        readable=True, timestamp=snap.get('timestamp'),
+        snapshot_fresh=st.get('snapshot_fresh'),
+        position_valid=st.get('position_valid'),
+        fix_type=st.get('fix_type'), gga_quality=st.get('gga_quality'),
+        satellites_used=st.get('satellites_used'),
+        satellites_tracked=st.get('satellites_tracked'),
+        hdop=st.get('hdop'), diff_age_s=st.get('diff_age_s'),
+        position_age_s=st.get('position_age_s'),
+        serial_connected=st.get('serial_connected'),
+        caster_connected=st.get('caster_connected'),
+        ntrip_state=st.get('ntrip_state'),
+        heading_valid=st.get('heading_valid'),
+        heading_std_deg=st.get('heading_std_deg'),
+        baseline_length_m=st.get('baseline_length_m'),
+        gnss_time=st.get('gnss_time'),
+        reasons=st.get('reasons', []),
+    )
+
+
+def _line_count(path):
+    try:
+        with open(path, 'r') as stream:
+            return sum(1 for line in stream if line.strip())
+    except OSError:
+        return 0
+
+
+def _dir_size(path):
+    total = 0
+    try:
+        for root, dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def cmd_ui_sidecar_start(args):
+    from rtk_stage1 import OUTDOOR_ONLY_RULE
+    name, token = str(args.name), str(args.token)
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name) or not _sidecar_token_ok(token):
+        _json_print(dict(ok=False, error='INVALID_ARGUMENT', message='地图名或批次令牌非法'))
+        return 2
+    if not args.outdoor:
+        _json_print(dict(ok=False, error='RTK_MAPPING_OUTDOOR_ONLY',
+                         message='RTK 建图仅限室外使用，其他情况不支持。需显式确认室外模式。',
+                         rule=OUTDOOR_ONLY_RULE))
+        return 2
+    try:
+        require_ros()
+    except SystemExit as exc:
+        _json_print(dict(ok=False, error='ROS_ENVIRONMENT_UNAVAILABLE', message=str(exc)))
+        return 1
+    bridge_bin = WS / 'install' / 'rtk_stage1' / 'lib' / 'rtk_stage1' / 'gnss_bridge'
+    recorder_bin = WS / 'install' / 'rtk_stage1' / 'lib' / 'rtk_stage1' / 'rtk_sync_recorder'
+    if not bridge_bin.is_file() or not recorder_bin.is_file():
+        _json_print(dict(ok=False, error='RTK_UI_COMPONENT_MISSING',
+                         message='Jetson 缺少 rtk_stage1 ROS 组件，请先部署编译 rtk_stage1_ws'))
+        return 1
+    services = {n: systemctl_active(n) for n in ('lite3-rtk-client.service', 'lite3-rtk-tunnel.service')}
+    if not all(v == 'active' for v in services.values()):
+        _json_print(dict(ok=False, error='RTK_SERVICE_INACTIVE',
+                         message='RTK 服务未运行：%s' % services, services=services))
+        return 1
+    snap = _snapshot_summary_for_sidecar()
+    if not snap.get('readable') or not snap.get('snapshot_fresh') or not snap.get('position_valid') \
+            or snap.get('fix_type') != 'RTK_FIXED':
+        _json_print(dict(ok=False, error='RTK_NOT_FIXED',
+                         message='室外 RTK 辅助建图需要有效的 RTK Fixed 固定解（当前 %s / valid=%s）' % (
+                             snap.get('fix_type'), snap.get('position_valid')),
+                         snapshot=snap))
+        return 1
+    directory = _sidecar_dir(token, name)
+    state_path = _sidecar_state_path(token)
+    if directory.exists() or state_path.exists():
+        _json_print(dict(ok=False, error='SIDECAR_EXISTS',
+                         message='该 RTK 记录批次已存在：' + str(directory)))
+        return 1
+    try:
+        free = shutil.disk_usage(STAGE1).free
+    except OSError:
+        free = None
+    if free is not None and free < 1500 * 1024 * 1024:
+        _json_print(dict(ok=False, error='INSUFFICIENT_DISK_SPACE',
+                         message='Jetson 磁盘剩余空间不足 1.5 GiB，无法记录 RTK 建图数据'))
+        return 1
+    directory.mkdir(parents=True)
+    (directory / 'recorded').mkdir()
+    started = utc_now()
+    metadata = dict(
+        schema_version='rtk-stage1/ui_mapping_rtk/1', map_id=name, mapping_session=name,
+        token=token, data_source='REAL_MAPPING_SESSION', outdoor_session=True,
+        outdoor_confirmed_by_operator=True, georeference_eligible=True,
+        started_utc=started, host=os.uname().nodename,
+        rtk_snapshot_at_start=snap,
+        note='UI factory mapping with outdoor RTK-assisted recording (RTK mapping outdoors only).')
+    write_json(directory / 'metadata.json', metadata)
+    entries = []
+    try:
+        bridge_entry = start_ros_bg(
+            'bridge',
+            ['ros2', 'run', 'rtk_stage1', 'gnss_bridge', '--ros-args',
+             '-p', 'snapshot_path:=/run/lite3-rtk/latest.json',
+             '-p', 'data_source:=REAL_MAPPING_SESSION',
+             '-p', 'mapping_session:=' + name,
+             '-p', 'georeference_eligible:=true',
+             '-p', 'publish_rate_hz:=1.0'],
+            directory / 'bridge.log', marker='gnss_bridge', domain=0)
+        entries.append(bridge_entry)
+        recorder_entry = start_ros_bg(
+            'recorder',
+            ['ros2', 'run', 'rtk_stage1', 'rtk_sync_recorder', '--ros-args',
+             '-p', 'output_dir:=' + str(directory / 'recorded'),
+             '-p', 'data_source:=REAL_MAPPING_SESSION',
+             '-p', 'mapping_session:=' + name,
+             '-p', 'georeference_eligible:=true'],
+            directory / 'recorder.log', marker='rtk_sync_recorder', domain=0)
+        entries.append(recorder_entry)
+        bag_entry = start_ros_bg(
+            'bag_watch',
+            [sys.executable, str(Path(__file__).resolve()), 'ui-sidecar', 'bag-watch',
+             '--out-dir', str(directory), '--name', name, '--token', token],
+            directory / 'bag.log', marker='ui-sidecar bag-watch', domain=0)
+        entries.append(bag_entry)
+        time.sleep(1.2)
+        dead = [e['name'] for e in entries if e['proc'].poll() is not None]
+        if dead:
+            raise RuntimeError('RTK 记录进程启动即退出：%s（请查看 %s）' % (
+                ','.join(dead), directory))
+    except Exception as exc:
+        for e in entries:
+            try:
+                stop_bg(e, timeout=5.0)
+            except Exception:
+                pass
+        write_json(directory / 'failed.json', dict(ok=False, error=repr(exc), started_utc=started))
+        _json_print(dict(ok=False, error='SIDECAR_START_FAILED', message=str(exc)))
+        return 1
+    state = dict(active=True, name=name, token=token, out_dir=str(directory),
+                 started_utc=started, data_source='REAL_MAPPING_SESSION',
+                 mapping_session=name, outdoor_session=True,
+                 processes=[stop_entry_dict(e) for e in entries])
+    write_json(directory / 'state.json', state)
+    write_json(state_path, state)
+    result = dict(ok=True, state='recording', name=name, token=token,
+                  out_dir=str(directory), started_utc=started,
+                  data_source='REAL_MAPPING_SESSION', outdoor_session=True,
+                  snapshot=snap, processes=state['processes'])
+    _json_print(result)
+    return 0
+
+
+def cmd_ui_sidecar_stop(args):
+    token = str(args.token)
+    state_path = _sidecar_state_path(token)
+    if not _sidecar_token_ok(token) or not state_path.is_file():
+        _json_print(dict(ok=False, error='NO_SIDECAR_SESSION', message='找不到该 RTK 记录批次'))
+        return 1
+    try:
+        state = json.loads(state_path.read_text())
+    except ValueError as exc:
+        _json_print(dict(ok=False, error='STATE_CORRUPT', message=str(exc)))
+        return 1
+    directory = Path(state.get('out_dir', ''))
+    stop_file = directory / 'stop_result.json'
+    if state.get('active') is False and stop_file.is_file():
+        try:
+            cached = json.loads(stop_file.read_text())
+            cached['already_stopped'] = True
+            cached['ok'] = True
+            _json_print(cached)
+            return 0
+        except ValueError:
+            pass
+    order = {'bag_watch': 0, 'recorder': 1, 'bridge': 2}
+    stop_results = []
+    for p in sorted(state.get('processes', []), key=lambda x: order.get(x.get('name'), 9)):
+        entry = dict(p, proc=None, log_handle=None)
+        timeout = 25.0 if p.get('name') == 'bag_watch' else 10.0
+        try:
+            stop_results.append(stop_bg(entry, sig=signal.SIGINT, timeout=timeout))
+        except Exception as exc:
+            stop_results.append(dict(pid=p.get('pid'), name=p.get('name'), status='error:' + str(exc)))
+    rec_summary_path = directory / 'recorded' / 'recorder_summary.json'
+    try:
+        recorder_summary = json.loads(rec_summary_path.read_text())
+    except (OSError, ValueError):
+        recorder_summary = {}
+    counts = {}
+    for fname in ('odometry', 'path', 'fix', 'heading', 'status', 'time_reference'):
+        fpath = directory / 'recorded' / (fname + '.jsonl')
+        counts[fname] = _line_count(fpath)
+        if fpath.is_file():
+            counts[fname + '_bytes'] = fpath.stat().st_size
+    bag_status = {}
+    try:
+        bag_status = json.loads((directory / 'bag_watch.json').read_text())
+    except (OSError, ValueError):
+        pass
+    bag_dir = directory / 'bag'
+    bag_info = ''
+    if bag_dir.is_dir() and (bag_dir / 'metadata.yaml').is_file():
+        try:
+            r = run_ros(['ros2', 'bag', 'info', str(bag_dir)], timeout=20, domain=0)
+            bag_info = r.stdout.strip()[:4000]
+        except subprocess.TimeoutExpired:
+            bag_info = 'ros2 bag info timeout'
+    result = dict(
+        ok=True, state='stopped', name=state.get('name'), token=token,
+        out_dir=str(directory), data_source='REAL_MAPPING_SESSION', outdoor_session=True,
+        stopped_utc=utc_now(), stop_results=stop_results, counts=counts,
+        recorder_summary=recorder_summary,
+        bag=dict(dir=str(bag_dir), bytes=_dir_size(bag_dir),
+                 topics=bag_status.get('topics'), status=bag_status, info=bag_info),
+        snapshot_at_stop=_snapshot_summary_for_sidecar())
+    if directory.is_dir():
+        write_json(stop_file, result)
+    state.update(active=False, stopped_utc=result['stopped_utc'], stop_results=stop_results)
+    write_json(state_path, state)
+    if directory.is_dir():
+        write_json(directory / 'state.json', state)
+    _json_print(result)
+    return 0
+
+
+def cmd_ui_sidecar_status(args):
+    token = str(args.token)
+    state_path = _sidecar_state_path(token)
+    if not _sidecar_token_ok(token) or not state_path.is_file():
+        _json_print(dict(ok=False, error='NO_SIDECAR_SESSION'))
+        return 1
+    try:
+        state = json.loads(state_path.read_text())
+    except ValueError as exc:
+        _json_print(dict(ok=False, error='STATE_CORRUPT', message=str(exc)))
+        return 1
+    directory = Path(state.get('out_dir', ''))
+    alive = []
+    for p in state.get('processes', []):
+        alive.append(dict(name=p.get('name'), pid=p.get('pid'),
+                          alive=pid_alive_marker(p['pid'], p.get('marker', ''))))
+    counts = {}
+    for fname in ('odometry', 'path', 'fix', 'heading', 'status', 'time_reference'):
+        fpath = directory / 'recorded' / (fname + '.jsonl')
+        counts[fname] = _line_count(fpath)
+    bag_status = {}
+    try:
+        bag_status = json.loads((directory / 'bag_watch.json').read_text())
+    except (OSError, ValueError):
+        pass
+    result = dict(ok=True, active=bool(state.get('active')), name=state.get('name'),
+                  token=token, out_dir=str(directory), started_utc=state.get('started_utc'),
+                  processes_alive=alive, counts=counts,
+                  bag_started=bool(bag_status.get('started')),
+                  bag_topics=bag_status.get('topics'),
+                  bag_bytes=_dir_size(directory / 'bag'),
+                  snapshot=_snapshot_summary_for_sidecar())
+    _json_print(result)
+    return 0
+
+
+def cmd_ui_sidecar_bag_watch(args):
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    status_path = out / 'bag_watch.json'
+    defaults = load_defaults()
+    configured = (defaults.get('recording') or {}).get('topics') or [
+        '/rslidar_points', '/imu/data', '/Odometry', '/path', '/gnss/fix', '/gnss/heading',
+        '/gnss/status', '/gnss/time_reference', '/tf', '/tf_static']
+    stop_flag = {'stop': False}
+
+    def _handler(signum, frame):
+        stop_flag['stop'] = True
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _handler)
+        except Exception:
+            pass
+    topics = []
+    ready = False
+    try:
+        import rclpy
+        rclpy.init()
+        node = rclpy.create_node('rtk_stage1_ui_bag_watch')
+        deadline = time.time() + 180.0
+        while not stop_flag['stop'] and time.time() < deadline:
+            try:
+                if len(node.get_publishers_info_by_topic('/Odometry')) > 0:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if ready and not stop_flag['stop']:
+            try:
+                present = [name for name, types in node.get_topic_names_and_types()]
+            except Exception:
+                present = []
+            if not present:
+                present = ['/rslidar_points', '/imu/data', '/Odometry', '/path', '/gnss/fix',
+                           '/gnss/heading', '/gnss/status', '/gnss/time_reference', '/tf', '/tf_static']
+            topics = [t for t in configured if t in set(present)]
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+        if rclpy.ok():
+            rclpy.shutdown()
+    except Exception as exc:
+        write_json(status_path, dict(started=False, reason='rclpy_error:' + str(exc),
+                                     created_utc=utc_now()))
+        return 1
+    if not ready or stop_flag['stop']:
+        write_json(status_path, dict(started=False, reason=('stopped_before_odometry' if stop_flag['stop'] else 'timeout_waiting_odometry'),
+                                     created_utc=utc_now()))
+        return 0
+    bag_dir = out / 'bag'
+    write_json(status_path, dict(started=True, topics=topics, bag_dir=str(bag_dir),
+                                 created_utc=utc_now()))
+    log_path = out / 'bag.log'
+    log = log_path.open('a')
+    proc = subprocess.Popen(['ros2', 'bag', 'record', '-o', str(bag_dir), '-s', 'sqlite3'] + topics,
+                            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    stop_sent = False
+    while proc.poll() is None:
+        if stop_flag['stop'] and not stop_sent:
+            stop_sent = True
+            try:
+                proc.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+        time.sleep(0.2)
+    log.close()
+    write_json(status_path, dict(started=True, topics=topics, bag_dir=str(bag_dir),
+                                 returncode=proc.returncode, ended_utc=utc_now(),
+                                 created_utc=json.loads(status_path.read_text()).get('created_utc')
+                                 if status_path.is_file() else None))
+    return 0
+
+
+def cmd_ui_sidecar(args):
+    sub = getattr(args, 'sidecar_command', None)
+    if sub == 'start':
+        return cmd_ui_sidecar_start(args)
+    if sub == 'stop':
+        return cmd_ui_sidecar_stop(args)
+    if sub == 'status':
+        return cmd_ui_sidecar_status(args)
+    if sub == 'bag-watch':
+        return cmd_ui_sidecar_bag_watch(args)
+    _json_print(dict(ok=False, error='UNKNOWN_SIDECAR_COMMAND'))
+    return 2
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest='command', required=True)
@@ -1279,6 +1666,25 @@ def build_parser():
     p = sub.add_parser('verify-factory')
     p.add_argument('--baseline', default='')
     p.set_defaults(func=cmd_verify_factory)
+
+    p = sub.add_parser('ui-sidecar')
+    ssub = p.add_subparsers(dest='sidecar_command', required=True)
+    ss = ssub.add_parser('start')
+    ss.add_argument('--name', required=True)
+    ss.add_argument('--token', required=True)
+    ss.add_argument('--outdoor', action='store_true')
+    ss.set_defaults(func=cmd_ui_sidecar)
+    sst = ssub.add_parser('stop')
+    sst.add_argument('--token', required=True)
+    sst.set_defaults(func=cmd_ui_sidecar)
+    sss = ssub.add_parser('status')
+    sss.add_argument('--token', required=True)
+    sss.set_defaults(func=cmd_ui_sidecar)
+    sbw = ssub.add_parser('bag-watch')
+    sbw.add_argument('--out-dir', required=True)
+    sbw.add_argument('--name', required=True)
+    sbw.add_argument('--token', required=True)
+    sbw.set_defaults(func=cmd_ui_sidecar)
     return ap
 
 

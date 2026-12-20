@@ -16,8 +16,11 @@ import uuid
 import threading
 from functools import wraps
 
-LINEAR_SPEED = .15
-ANGULAR_SPEED = .3
+LINEAR_SPEED = .5
+LATERAL_SPEED = .5
+ANGULAR_SPEED = 1.0
+SPEED_STEP = .05
+MIN_LINEAR_SPEED = .05
 LEASE_SECONDS = .35
 
 
@@ -59,26 +62,27 @@ class ManualWorker:
                 self.supervisor.stop('手动控制维护异常：'+str(error))
 
 
-def velocity(x, yaw):
-    if isinstance(x, bool) or isinstance(yaw, bool):raise ValueError('速度格式无效')
-    x, yaw = float(x), float(yaw)
-    if not math.isfinite(x+yaw) or abs(x)>LINEAR_SPEED or abs(yaw)>ANGULAR_SPEED:
+def velocity(x, y, yaw):
+    if isinstance(x, bool) or isinstance(y, bool) or isinstance(yaw, bool):raise ValueError('速度格式无效')
+    x, y, yaw = float(x), float(y), float(yaw)
+    if (not math.isfinite(x+y+yaw) or abs(x)>LINEAR_SPEED
+            or abs(y)>LATERAL_SPEED or abs(yaw)>ANGULAR_SPEED):
         raise ValueError('手动速度超过固定低速范围')
-    return x, yaw
+    return x, y, yaw
 
 
 class ManualLease:
     def __init__(self, clock=time.monotonic):
-        self.clock=clock;self.deadline=-1.;self.value=(0.,0.)
+        self.clock=clock;self.deadline=-1.;self.value=(0.,0.,0.)
 
-    def update(self, x, yaw, deadline):
-        value=velocity(x,yaw);now=self.clock()
+    def update(self, x, y, yaw, deadline):
+        value=velocity(x,y,yaw);now=self.clock()
         if not math.isfinite(deadline) or not now<deadline<=now+LEASE_SECONDS+.01:
             raise ValueError('手动指令已过期')
         self.value=value;self.deadline=deadline
 
     def current(self):
-        return self.value if self.clock()<self.deadline else (0.,0.)
+        return self.value if self.clock()<self.deadline else (0.,0.,0.)
 
 
 class ManualSupervisor:
@@ -153,8 +157,8 @@ class ManualSupervisor:
             self.audit('drive_rejected',reason='stale_token_or_sequence',
                        token_age_ms=None if issued is None else round((now-issued)*1000,2))
             raise ValueError('手动指令令牌或序号已过期')
-        x,yaw=velocity(command.get('x'),command.get('yaw'));self.sequence=seq
-        self._write(dict(op='drive',x=x,yaw=yaw,deadline=min(now+LEASE_SECONDS,issued+LEASE_SECONDS)))
+        x,y,yaw=velocity(command.get('x'),command.get('y',0.),command.get('yaw'));self.sequence=seq
+        self._write(dict(op='drive',x=x,y=y,yaw=yaw,deadline=min(now+LEASE_SECONDS,issued+LEASE_SECONDS)))
         self.accepted+=1;self.max_token_age=max(self.max_token_age,now-issued)
         if self.last_drive is not None:self.max_gap=max(self.max_gap,now-self.last_drive)
         self.last_drive=now
@@ -178,7 +182,8 @@ class ManualSupervisor:
     @synchronized
     def snapshot(self):
         return dict(phase=self.phase,reason=self.reason,arm_id=self.arm_id,
-                    linear_speed=LINEAR_SPEED,angular_speed=ANGULAR_SPEED,lease_seconds=LEASE_SECONDS,log_path=self.log_path)
+                    linear_speed=LINEAR_SPEED,lateral_speed=LATERAL_SPEED,angular_speed=ANGULAR_SPEED,
+                    lease_seconds=LEASE_SECONDS,log_path=self.log_path)
 
     @synchronized
     def poll(self):
@@ -269,7 +274,7 @@ def guard_main():
                     try:
                         value=json.loads(raw)
                         if value.get('op')!='drive':raise ValueError('unknown command')
-                        lease.update(value['x'],value['yaw'],float(value['deadline']))
+                        lease.update(value['x'],value.get('y',0.),value['yaw'],float(value['deadline']))
                     except (ValueError,KeyError,TypeError):stopping=True;reason='无效或过期手动指令，已归零'
             now=time.monotonic()
             # Preserve the first stop cause during the zero-output tail.
@@ -280,8 +285,8 @@ def guard_main():
                 if zero_until is None:zero_until=now+.3;last_publish=-1e9
                 if now>=zero_until:break
             if (lease.deadline>0 or published) and now-last_publish>=.05:
-                x,yaw=(0.,0.) if stopping else lease.current()
-                msg=Twist();msg.linear.x=x;msg.angular.z=yaw;publisher.publish(msg)
+                x,y,yaw=(0.,0.,0.) if stopping else lease.current()
+                msg=Twist();msg.linear.x=x;msg.linear.y=y;msg.angular.z=yaw;publisher.publish(msg)
                 last_publish=now;published=True
             rclpy.spin_once(node,timeout_sec=0)
             if stopping:time.sleep(.01)

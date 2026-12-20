@@ -26,9 +26,11 @@ class FactoryMappingProcess(QObject):
     def can_save(self):
         return self.active and self.stage in ('CAPTURING', 'SCANNING', 'STOP_FAILED')
 
-    def start(self, name, robot, key, resume=False):
+    def start(self, name, robot, key, resume=False, rtk=False, rtk_outdoor=False):
         if self.active:
             raise ValueError('建图批次正在运行')
+        if rtk and not rtk_outdoor:
+            raise ValueError('RTK 辅助建图仅限室外使用，需先确认室外环境与 RTK Fixed')
         self.output = b''
         self.diagnostics = b''
         self.result = None
@@ -42,7 +44,10 @@ class FactoryMappingProcess(QObject):
         process.finished.connect(self.finish)
         process.errorOccurred.connect(self.process_error)
         args = ['-u', str(ROOT / 'scripts/factory_mapping.py'), '--ui-worker',
-                '--robot', robot, '--key', key, name]
+                '--robot', robot, '--key', key]
+        if rtk:
+            args += ['--rtk', '--rtk-outdoor']
+        args.append(name)
         if resume:
             args.append('--resume')
         process.start(sys.executable, args)

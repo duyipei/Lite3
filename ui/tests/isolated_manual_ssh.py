@@ -32,7 +32,7 @@ def main():
 
     def handle(command):
         # The receiver cannot request movement even inside the isolated domain.
-        command['x']=command['yaw']=0.
+        command['x']=command['y']=command['yaw']=0.
         supervisor.drive(command);now=time.monotonic();counts['accepted']+=1
         if last[0] is not None:gaps.append(now-last[0])
         last[0]=now

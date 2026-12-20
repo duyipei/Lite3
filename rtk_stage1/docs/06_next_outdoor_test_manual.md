@@ -1,6 +1,8 @@
 # 下一次室外真实建图与自动初始定位操作手册
 
-> 重要约束：**RTK 建图仅限室外使用，其他情况不支持**。`mapping start` 必须带 `--outdoor`。正式地图只有在“室外真实同步建图 + 外参已确认 + 时间同步有效 + 配准质量合格”时才可能是 `VALID`。当前 `rtk_stage1/config/gnss_extrinsics.yaml` 仍为 `UNCONFIRMED`（未在现场测量外参），**在完成外参实测并确认前，真实室外数据也只能得到 `EXTRINSICS_UNCONFIRMED`，不会被标记为 VALID，也不会用于自动初始化**。
+> 重要约束：**RTK 建图仅限室外使用，其他情况不支持**。`mapping start` 必须带 `--outdoor`。
+>
+> 2026-12-17 更新（详见 `08_relaxed_assumptions_policy.md`）：默认采用**实用放宽模式**——外参可以使用配置中的估算值（当前 `rtk_stage1/config/gnss_extrinsics.yaml` 已按 Mid-360 官方安装位置向后 20 cm、向上 30 cm 填为 `(-0.013, 0, 0.700) m`，标记 `UNCONFIRMED` 并记录假设/不确定度）；双天线短基线噪声航向默认放宽（std ≤30°、基线 ≥0.05 m）并做多帧圆周平滑，用于给 NDT 一个粗略初始 yaw。仍要求室外真实同步建图、时间同步有效、配准质量合格，且模拟/诊断数据不能冒充正式地图。
 
 ## 0. 出发前必须完成的准备（缺一不可）
 
@@ -10,14 +12,14 @@
    python3 rtk_stage1/scripts/verify_factory_baseline.py
    ```
    期望 `unchanged: true`（1,350 项，0 不匹配 0 缺失）。
-2. **实测并填写外参**（不要编造数值）：测量主天线相位中心相对 `base_link` 的 XYZ、Faster-LIO body/IMU 相对 `base_link` 的平移与旋转、双天线基线长度与相对机头安装偏角，填写 `rtk_stage1/config/gnss_extrinsics.yaml` 各字段并把 `confirmed: true`、顶层 `status: CONFIRMED`、`simulation_only: false`。建议另存一份实测记录（日期、工具、测量方法）。同步到机器狗：
+2. **外参（默认已有估算值，可继续优化）**：`rtk_stage1/config/gnss_extrinsics.yaml` 已填入基于官方 Mid-360 外参的估算值：主天线 `[-0.013, 0, 0.700] m`、`uncertainty_m=[0.10,0.10,0.10]`，`confirmed: false` / `status: UNCONFIRMED`。默认放宽模式会直接使用该估算值，在 georeference/initializer 中标记 `assumed_zero`/`assumptions`/`warnings` 并用不确定度放大协方差。若后续实测到精确外参，改为实测值并设 `confirmed: true`/`status: CONFIRMED` 即可；若希望严格要求实测外参，可在离线构建时加 `--strict-extrinsics` 或设置 `heading_mode: strict`、`allow_assumed_extrinsics: false`。同步到机器狗：
    ```bash
    # 在虚拟机把填好的外参同步到机器狗
    rsync -a -e "ssh -F /dev/null -o UserKnownHostsFile=recovery/known_hosts -o StrictHostKeyChecking=yes ..." \
      rtk_stage1/config/gnss_extrinsics.yaml ysc@10.119.1.171:/home/ysc/lite3_patrol_project/rtk_stage1/config/
    ```
    （如现场直接在 Jetson 编辑该文件亦可。）
-3. **检查双天线基线是否满足自动初始化要求**：默认门槛 `heading_std_deg ≤ 5°` 且 `baseline_length_m ≥ 0.2 m` 且解类型 `NARROW_INT`。当前实测基线仅约 0.07–0.10 m、航向标准差 7–23°，**不满足门槛**。若不能加长基线/修正安装，自动初始化会拒绝使用航向（这是设计行为；回退为原厂 RViz 2D Pose Estimate 人工初始化，不得把 yaw=0 或航迹角当机头方向）。
+3. **双天线航向（已放宽）**：默认 relaxed 门槛 `heading_std_deg ≤ 30°`、`baseline_length_m ≥ 0.05 m`、解类型 `NARROW_INT/NARROW_FLOAT`；节点对最近 5 帧有效航向做圆周平均后作为粗略初始 yaw，并按原始航向标准差增大 yaw 协方差，NDT 负责精细收敛。当前硬件实测基线约 0.08 m、std 约 7–20° 在默认模式下可用。若仍出现航向被拒或 NDT 无法收敛，可配置 `fallback_map_yaw_deg`（人工给地图粗略 yaw）或改用原厂 RViz 2D Pose Estimate 人工初始化。严格模式（`heading_mode: strict`, ≤5°/≥0.2 m/NARROW_INT）仍保留可用。
 4. **硬件与网络**：
    - 机器狗电量充足、急停与现场操作者就位；遥控器/原有运动控制保持原厂方式（本阶段脚本不发送任何运动指令）。
    - RTK：`lite3-rtk-tunnel.service`、`lite3-rtk-client.service` active；NTRIP 认证正常；UM982 串口 by-id 存在且唯一。
@@ -83,7 +85,7 @@ bash scripts/factory_rtk_mapping.sh start MAP_ID --outdoor
 
 ## 3. 室外自动初始定位（RTK 自动代替手动画 2D Pose Estimate）
 
-前置：`rtk_stage1/maps/<MAP_ID>/map_georeference.yaml` 状态 `VALID`，其中 `data_source=REAL_MAPPING_SESSION`、`outdoor_session=true`、`georeference_eligible=true`、`time_sync.valid=true`、`extrinsics.status=CONFIRMED` 且非 simulation；地图包内 `lite3.pcd` 的 SHA256 与文件一致；`gnss_extrinsics.yaml` 为实测已确认值；`gnss-check` 显示双天线航向 `usable=true`（否则节点会按设计拒绝，转人工初始化）。
+前置：`rtk_stage1/maps/<MAP_ID>/map_georeference.yaml` 状态 `VALID`，其中 `data_source=REAL_MAPPING_SESSION`、`outdoor_session=true`、`georeference_eligible=true`、`time_sync.valid=true` 且非 simulation；放宽模式下 `extrinsics.status` 可为 `ASSUMED_ZERO_UNCONFIRMED`（`assumed_zero=true`，使用估算外参并增大协方差），但若设 `allow_assumed_extrinsics=false` 则仍需 `CONFIRMED`；地图包内 `lite3.pcd` 的 SHA256 与文件一致；`gnss-check` 显示双天线航向在 relaxed 门槛下 `usable=true`（否则使用 `fallback_map_yaw_deg` 或人工初始化）。
 
 1. **只读校验（不发布任何位姿）**：
    ```bash

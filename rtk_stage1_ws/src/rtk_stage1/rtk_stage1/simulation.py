@@ -233,9 +233,24 @@ def run_simulation_scenario(extrinsics_sim_path, outdir=None, seed=20261216,
         r_bad_fix = init_mod.compute_initial_pose(bad_fix, heading, doc, extrinsics_doc,
                                                   config=init_cfg, pcd_path=str(pcd_path) if pcd_path else None,
                                                   allow_simulation_test=True)
+        relaxed_cfg = dict(heading_mode='relaxed', heading_max_std_deg=30.0,
+                           heading_min_baseline_m=0.05,
+                           heading_allowed_solution_types=['NARROW_INT', 'NARROW_FLOAT'])
+        r_relaxed = init_mod.compute_initial_pose(fix, bad_heading, doc, extrinsics_doc,
+                                                  config=relaxed_cfg,
+                                                  pcd_path=str(pcd_path) if pcd_path else None,
+                                                  allow_simulation_test=True)
         report['initial_pose_negative_checks'] = dict(
             low_quality_heading=dict(status=r_bad_h.get('status'), stage=r_bad_h.get('stage'),
                                      reasons=r_bad_h.get('reasons')),
+            noisy_short_baseline_heading_relaxed=dict(
+                status=r_relaxed.get('status'), stage=r_relaxed.get('stage'),
+                reasons=r_relaxed.get('reasons'),
+                yaw_source=(r_relaxed.get('diagnostics') or {}).get('yaw_source'),
+                warnings=r_relaxed.get('warnings', []),
+                position_error_m=(float(np.linalg.norm(
+                    np.asarray(r_relaxed['pose']['position'], dtype=float) - p_map_true))
+                    if r_relaxed.get('status') == 'POSE_READY' else None)),
             simulation_georef_in_production_mode=dict(status=r_prod.get('status'),
                                                        stage=r_prod.get('stage'),
                                                        reasons=r_prod.get('reasons')),
@@ -299,11 +314,49 @@ def run_gate_checks(data, extrinsics_sim_path):
         ok=(not d_indoor['valid'] and 'rtk_mapping_outdoor_only' in d_indoor['rejection_reasons']))
 
     template = ext_mod.load_extrinsics(_find_config_file('gnss_extrinsics.yaml'))
-    d_ext = geo_mod.build_georeference(data_source=DATA_SOURCE_MAPPING, outdoor_session=True,
-                                       extrinsics_doc=template, **base_kwargs)
-    checks['extrinsics_unconfirmed'] = dict(
-        status=d_ext['status'], reasons=d_ext['rejection_reasons'],
-        ok=(d_ext['status'] == 'EXTRINSICS_UNCONFIRMED'))
+    d_ext_strict = geo_mod.build_georeference(data_source=DATA_SOURCE_MAPPING,
+                                              outdoor_session=True, extrinsics_doc=template,
+                                              allow_assumed_extrinsics=False, **base_kwargs)
+    checks['extrinsics_unconfirmed_strict_mode'] = dict(
+        status=d_ext_strict['status'], reasons=d_ext_strict['rejection_reasons'],
+        ok=(d_ext_strict['status'] == 'EXTRINSICS_UNCONFIRMED'))
+    # assumed-zero extrinsics allowed by default: use data generated with zero lever arm
+    # so mismatch is purely about unconfirmed extrinsics records, not lever arm bias.
+    zero_sim = json.loads(json.dumps(extrinsics_doc))
+    zero_sim['primary_antenna']['translation_m'] = [0.0, 0.0, 0.0]
+    zero_sim['primary_antenna']['uncertainty_m'] = [0.01, 0.01, 0.01]
+    zero_sim['dual_antenna']['baseline_yaw_offset_deg'] = 0.0
+    zero_sim['dual_antenna']['antenna1_to_antenna2_baseline_m'] = 0.5
+    zero_data = build_simulation_data(zero_sim)
+    # all-null UNCONFIRMED template: every offset falls back to explicit zero assumptions
+    null_template = {
+        'schema_version': 'rtk-stage1/extrinsics/1', 'status': 'UNCONFIRMED',
+        'simulation_only': False,
+        'primary_antenna': {'translation_m': None, 'uncertainty_m': None, 'confirmed': False},
+        'lio_body_to_base_link': {'translation_m': None, 'rotation_xyzw': None, 'confirmed': False},
+        'dual_antenna': {'antenna1_to_antenna2_baseline_m': None,
+                         'baseline_yaw_offset_deg': None, 'confirmed': False},
+    }
+    d_assumed = geo_mod.build_georeference(
+        map_id='gate_assumed_extrinsics', map_version='GATE', pcd_path=None, map_frame='map',
+        origin_geodetic=origin, lio_samples=zero_data['lio_samples'],
+        gnss_samples=zero_data['gnss_samples'], data_source=DATA_SOURCE_MAPPING,
+        mapping_session='TEST_SESSION', outdoor_session=True, extrinsics_doc=null_template,
+        registration_config=reg_cfg, time_config=time_cfg,
+        allow_assumed_extrinsics=True)
+    ok_assumed, reasons_assumed = geo_mod.validate_georeference(d_assumed, require_real=True)
+    ok_assumed_strict, reasons_assumed_strict = geo_mod.validate_georeference(
+        d_assumed, require_real=True, allow_assumed_extrinsics=False)
+    checks['extrinsics_assumed_zero_allowed'] = dict(
+        status=d_assumed['status'], reasons=d_assumed['rejection_reasons'],
+        extrinsics_status=(d_assumed.get('extrinsics') or {}).get('status'),
+        assumed_zero=(d_assumed.get('extrinsics') or {}).get('assumed_zero'),
+        assumptions=d_assumed.get('assumptions', []),
+        validate_ok=ok_assumed, validate_strict_ok=ok_assumed_strict,
+        validate_strict_reasons=reasons_assumed_strict,
+        ok=(d_assumed['status'] == 'VALID'
+            and (d_assumed.get('extrinsics') or {}).get('assumed_zero') is True
+            and ok_assumed and not ok_assumed_strict))
 
     # synthetic unit-test fixture: confirmed extrinsics derived from simulation values,
     # explicitly marked fixture_only; never written as a production map.

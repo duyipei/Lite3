@@ -195,6 +195,7 @@ class ConsoleWindow(QMainWindow):
         self.map_stage='IDLE'
         self.cloud_ticket=0
         self.completed_cloud=None
+        self.navigation_health=None
 
         self.build()
         self.load_maps()
@@ -216,6 +217,8 @@ class ConsoleWindow(QMainWindow):
         h.addWidget(label('Lite3  巡检控制台','title'))
         h.addStretch()
         self.nav_status=label('原厂状态待连接','badge');h.addWidget(self.nav_status)
+        self.ndt_status=label('NDT 待连接','badge');h.addWidget(self.ndt_status)
+        self.ndt_status.setVisible(not self.demo)
         self.connection_status=label('●  未连接');h.addWidget(self.connection_status);layout.addWidget(top)
         self.battery_status=label('电量 —','badge');self.battery_status.setMinimumWidth(90);self.battery_status.setToolTip('等待真实电量数据；不根据电压估算百分比');h.addWidget(self.battery_status)
         self.battery_hint=label('','muted');h.addWidget(self.battery_hint)
@@ -393,6 +396,16 @@ class ConsoleWindow(QMainWindow):
         self.mapping_confirm=QCheckBox('机器狗已静止，导航已结束，现场遥控')
         self.mapping_confirm.setToolTip('点击开始后保持静止，直到界面提示可以遥控扫图')
         self.mapping_confirm.setObjectName('operatorConfirmation');ml.addWidget(self.mapping_confirm)
+        self.mapping_rtk=QCheckBox('室外 RTK 辅助建图（仅室外）')
+        self.mapping_rtk.setToolTip('仅限室外使用：同步记录 Faster-LIO 轨迹与 GNSS/RTK，建图后生成地图地理参考，供 RTK 自动初始定位辅助 NDT')
+        self.mapping_rtk.toggled.connect(self.rtk_toggled);ml.addWidget(self.mapping_rtk)
+        self.mapping_rtk_confirm=QCheckBox('已确认在室外开阔环境，RTK 当前为 Fixed 固定解')
+        self.mapping_rtk_confirm.setToolTip('RTK 建图仅限室外使用；开始建图前需等待 RTK 固定解并确认室外环境')
+        self.mapping_rtk_confirm.setObjectName('operatorConfirmation')
+        self.mapping_rtk_confirm.setEnabled(False)
+        self.mapping_rtk_confirm.toggled.connect(lambda _=None:self.refresh());ml.addWidget(self.mapping_rtk_confirm)
+        self.mapping_rtk_status=label('RTK 辅助建图未启用（仅原厂建图）')
+        self.mapping_rtk_status.setWordWrap(True);ml.addWidget(self.mapping_rtk_status)
         self.mapping_start=button('开始原厂建图',self.start_mapping,primary=True)
         self.mapping_stop=button('结束建图并生成地图',self.stop_mapping)
         ml.addWidget(self.mapping_start);ml.addWidget(self.mapping_stop)
@@ -809,6 +822,15 @@ class ConsoleWindow(QMainWindow):
             return '请等待当前地图操作完成'
         return ''
 
+    def rtk_toggled(self, checked):
+        self.mapping_rtk_confirm.setEnabled(bool(checked))
+        if not checked:
+            self.mapping_rtk_confirm.setChecked(False)
+            self.mapping_rtk_status.setText('RTK 辅助建图未启用（仅原厂建图）')
+        else:
+            self.mapping_rtk_status.setText('RTK 辅助建图已选择（仅室外）：需 RTK Fixed 固定解；建图后生成地图地理参考')
+        self.refresh()
+
     def start_mapping(self):
         if self.mapping_confirm.isChecked():
             self.guarded(lambda: self.launch_mapping(resume=False))
@@ -834,6 +856,9 @@ class ConsoleWindow(QMainWindow):
         reason = self.mapping_blocker()
         if reason:
             raise ValueError(reason)
+        rtk = bool(self.mapping_rtk.isChecked())
+        if rtk and not self.mapping_rtk_confirm.isChecked():
+            raise ValueError('启用 RTK 辅助建图时必须确认在室外开阔环境且 RTK 当前为 Fixed 固定解')
         name = validate_name(self.mapping_name.text().strip())
         if name == 'lite3':
             raise ValueError('lite3 是原厂默认地图名，请使用新名称')
@@ -854,8 +879,17 @@ class ConsoleWindow(QMainWindow):
             self.canvas.mapping_trace = None
             self.canvas.clouds.pop('mapping', None)
         self.mapping_confirm.setChecked(False)
+        if rtk:
+            self.mapping_rtk_confirm.setChecked(False)
+            self.mapping_rtk_status.setText('RTK 辅助建图已启动，等待 Jetson 检查 RTK 服务与固定解')
+        else:
+            self.mapping_rtk_status.setText('RTK 辅助建图未启用（仅原厂建图）')
         self.map_progress('CHECKING', '正在连接 Jetson，继续本次批次' if resume else '开始检查原厂建图环境')
-        self.mapping_process.start(name, *self.map_endpoint, resume=resume)
+        if rtk:
+            self.mapping_process.start(name, *self.map_endpoint, resume=resume,
+                                       rtk=True, rtk_outdoor=True)
+        else:
+            self.mapping_process.start(name, *self.map_endpoint, resume=resume)
         self.refresh()
 
     def stop_mapping(self):
@@ -871,6 +905,20 @@ class ConsoleWindow(QMainWindow):
             self.log('本机尚未生成批次目录')
 
     def map_progress(self, stage, detail):
+        if stage == 'RTK_STATUS':
+            self.mapping_rtk_status.setText(detail)
+            return
+        if stage in ('RTK_CHECKING', 'RTK_RECORDING', 'RTK_ANALYZING', 'RTK_GEOREF',
+                     'RTK_WARNING', 'RTK_COMPLETED'):
+            prefixes = {'RTK_CHECKING': 'RTK 检查中', 'RTK_RECORDING': 'RTK 记录中',
+                        'RTK_ANALYZING': 'RTK 地理参考计算中', 'RTK_GEOREF': 'RTK 地理参考',
+                        'RTK_WARNING': 'RTK 提示', 'RTK_COMPLETED': 'RTK 完成'}
+            self.mapping_rtk_status.setText(prefixes.get(stage, stage) + ' · ' + detail)
+            self.mapping_details.show()
+            line = stage + ' · ' + detail
+            self.mapping_details.appendPlainText(line)
+            self.log(line)
+            return
         self.map_stage = stage
         labels = {'CHECKING': '检查原厂建图环境', 'MAPPING': '正在启动原厂 Faster-LIO',
                   'READING_CAPTURE': '校验机载保存记录', 'PCD_SAVED': '机载 PCD 已保存',
@@ -896,6 +944,21 @@ class ConsoleWindow(QMainWindow):
         self.grid_preview.setPixmap(QPixmap(str(path.with_suffix('.pgm'))).scaled(270,170,Qt.KeepAspectRatio))
         self.grid_preview.show()
         self.map_progress('COMPLETED', str(path))
+        try:
+            manifest = self.mapping_job / 'manifest.json'
+            state = json.loads(manifest.read_text()) if manifest.is_file() else {}
+            rtk = state.get('rtk') or {}
+            if rtk.get('enabled'):
+                res = rtk.get('result') or {}
+                if res.get('ok'):
+                    self.mapping_rtk_status.setText(
+                        'RTK 地理参考已生成 · %s · 已保存到机载 rtk_stage1/maps/%s' % (
+                            res.get('status'), path.parent.name))
+                elif res:
+                    self.mapping_rtk_status.setText(
+                        'RTK 地理参考未完成 · %s' % (res.get('error') or res.get('status') or '未知'))
+        except (OSError, ValueError, AttributeError):
+            pass
         self.refresh()
 
     def reset_cloud(self):
@@ -981,6 +1044,56 @@ class ConsoleWindow(QMainWindow):
     def clear_cloud_history(self):self.canvas.history=None;self.canvas.update()
     def cursor(self,x,y):self.coordinate.setText('X %.2f m    Y %.2f m'%(x,y))
 
+    def refresh_navigation_status(self, state, live, mapping_busy):
+        runtime = state.get('navigation_runtime', {})
+        localization = state.get('localization', {})
+        if not live:
+            waiting = '等待状态更新' if self.session.connected else '待连接'
+            process_text = '导航进程 · ' + waiting
+            process_detail = process_text
+            ndt_text = 'NDT · ' + waiting
+            ndt_detail = ndt_text
+            nav2_detail = ''
+        else:
+            if runtime.get('idle') is True:
+                process_text = '导航进程未运行'
+                process_detail = process_text
+                ndt_text = 'NDT 等待导航进程'
+            else:
+                if state.get('factory_runtime'):
+                    process_text = '导航进程已加载'
+                    process_detail = process_text
+                else:
+                    process_text = '导航进程待核验'
+                    process_detail = state.get('factory_runtime_reason') or process_text
+                ndt_text = 'NDT 定位已确认' if localization.get('ready') else 'NDT 等待定位确认'
+            ndt_detail = ndt_text if runtime.get('idle') is True else localization.get('reason') or ndt_text
+            lifecycle = '已就绪' if state.get('navigation_active') else '等待就绪'
+            action = '可用' if state.get('action_ready') else '不可用'
+            nav2_detail = f'Nav2 生命周期{lifecycle}，NavigateToPose {action}'
+
+        self.ndt_status.setText(ndt_text)
+        self.ndt_status.setToolTip(ndt_detail)
+        self.nav_status.setToolTip('\n'.join(filter(None, (process_detail, nav2_detail))))
+        nav_text = process_text
+        if self.demo:
+            nav_text = '离线演示'
+        elif self.session.returning and self.session.returning['mode'] == 'stop':
+            nav_text = '正在结束导航'
+        elif self.manual.phase != 'disabled':
+            nav_text = '人工接管 · 低速键盘' if self.manual.phase == 'armed' else '正在切换人工接管'
+        elif mapping_busy:
+            nav_text = '原厂建图批次运行中'
+        self.nav_status.setText(nav_text)
+
+        if self.demo or not self.session.connected:
+            self.navigation_health = None
+        elif live or self.navigation_health is not None:
+            health = (process_text, process_detail, ndt_detail, nav2_detail)
+            if health != self.navigation_health:
+                self.navigation_health = health
+                self.log('；'.join(dict.fromkeys(filter(None, health))))
+
     def refresh(self):
         self.session.tick();s=self.session.state;fresh=self.session.fresh;live=fresh and not self.demo
         mapping_busy = bool(self.mapping_process.active or s.get('mapping_native')
@@ -1010,12 +1123,10 @@ class ConsoleWindow(QMainWindow):
         link_style='color:'+connection_color+';font-weight:600'
         if self.connection_status.styleSheet()!=link_style:self.connection_status.setStyleSheet(link_style)
         self.connection_status.setText('●  演示' if self.demo else '●  已连接' if fresh else '●  未连接 / 状态过期')
-        ready=bool(s.get('navigation_active') and s.get('action_ready') and s.get('localization',{}).get('ready'))
-        nav_text=('定位导航已确认' if ready else '等待 NDT 定位确认' if s.get('factory_runtime') else '原厂导航未加载')
-        self.nav_status.setText('离线演示' if self.demo else '原厂建图批次运行中' if mapping_busy else nav_text)
-        if self.manual.phase!='disabled':
-            self.nav_status.setText('人工接管 · 低速键盘' if self.manual.phase=='armed' else '正在切换人工接管')
-        if self.session.returning and self.session.returning['mode']=='stop':self.nav_status.setText('正在结束导航')
+        localization=s.get('localization',{})
+        nav2_ready=bool(s.get('navigation_active') and s.get('action_ready'))
+        ready=nav2_ready and bool(localization.get('ready'))
+        self.refresh_navigation_status(s,live,mapping_busy)
         if s.get('navigation_runtime',{}).get('idle'):self.operator.setChecked(False)
         d=self.session.selected[1]['descriptor'] if self.session.selected else None
         title='地图三件套一致 · 已加载匹配' if self.session.verified else '三件套已核验，等待原厂加载相同地图' if s.get('map_files_verified') else '地图三件套未核验'
@@ -1028,7 +1139,17 @@ class ConsoleWindow(QMainWindow):
         self.delete_map_button.setEnabled(not blocker)
         self.delete_map_button.setToolTip(blocker or ('仅从列表移除' if external else '移到本地回收站，保留机载地图'))
         self.map_combo.setToolTip((self.session.selected[0]+'\n%d × %d · %.2f m/格'%(d['width'],d['height'],d['resolution'])) if d else '')
-        self.pose_state.setText('初始点已保存 · NDT 定位已确认' if self.session.initial_ready and s.get('pose') else s.get('localization',{}).get('reason','已发送初始位姿，等待 NDT 定位确认') if self.session.initial is not None else '尚未设置初始位姿 · 可在地图拖动箭头或输入坐标')
+        if self.session.initial is None:
+            pose_text='尚未设置初始位姿 · 可在地图拖动箭头或输入坐标'
+        elif not live:
+            pose_text='初始点已保存 · 等待实时定位状态'
+        elif not localization.get('ready'):
+            pose_text='初始点已保存 · '+(localization.get('reason') or '等待 NDT 定位确认')
+        elif not self.session.initial_ready or not s.get('pose'):
+            pose_text='初始点已保存 · 等待初始位姿后的新定位 TF'
+        else:
+            pose_text='初始点已保存 · NDT 定位已确认'
+        self.pose_state.setText(pose_text)
         self.canvas.pose=s.get('pose') if fresh else None;self.canvas.path=s.get('path',[]) if fresh else []
         self.canvas.initial=self.session.initial
         self.canvas.allow_nav_cloud=bool(self.demo or self.session.initial_ready)
@@ -1113,8 +1234,20 @@ class ConsoleWindow(QMainWindow):
         self.mapping_confirm.setEnabled(not reason)
         if reason and not self.mapping_process.active:
             self.mapping_confirm.setChecked(False)
-        self.mapping_start.setEnabled(not reason and self.mapping_confirm.isChecked())
-        self.mapping_start.setToolTip(reason or '已准备现场遥控，确认后启动原厂建图')
+        self.mapping_rtk.setEnabled(not reason and not self.mapping_process.active)
+        self.mapping_rtk_confirm.setEnabled(not reason and self.mapping_rtk.isChecked())
+        if not self.mapping_rtk.isChecked():
+            self.mapping_rtk_confirm.setChecked(False)
+        rtk_ready = (not self.mapping_rtk.isChecked()) or self.mapping_rtk_confirm.isChecked()
+        self.mapping_start.setEnabled(not reason and self.mapping_confirm.isChecked() and rtk_ready)
+        if reason:
+            tip = reason
+        elif self.mapping_rtk.isChecked() and not self.mapping_rtk_confirm.isChecked():
+            tip = '请先确认在室外开阔环境且 RTK 当前为 Fixed 固定解'
+        else:
+            tip = ('已确认室外环境，启动原厂 Faster-LIO + RTK 同步记录'
+                   if self.mapping_rtk.isChecked() else '已准备现场遥控，确认后启动原厂建图')
+        self.mapping_start.setToolTip(tip)
         self.mapping_stop.setEnabled(self.mapping_process.can_save)
         self.mapping_name.setEnabled(not mapping_busy)
         self.mapping_retry.setVisible(not self.demo and not mapping_busy and self.mapping_batch() is not None)
@@ -1122,10 +1255,14 @@ class ConsoleWindow(QMainWindow):
         if self.session.returning:
             self.notice.setText('已请求正常退出原厂导航，正在核验进程；退出后请重新加载地图并设置初始位姿。' if self.session.returning.get('phase')=='stopping' else '正在取消原厂目标与巡航；等待退出确认后继续。')
         elif self.session.exit_unconfirmed:self.notice.setText('导航退出尚未确认；未强制结束进程，请检查机载日志或重新连接读取状态。')
-        if fresh and not self.demo:
-            self.footer.setText('  '+('原厂导航已就绪' if ready else '原厂导航未运行或未通过链路核验')+
+        if live:
+            self.footer.setText('  '+('Nav2 接口就绪' if nav2_ready else '等待 Nav2 接口就绪')+
                 '  ·  '+('雷达输入更新中' if s.get('mapping_inputs',{}).get('lidar') else '雷达暂无新数据')+
                 '  ·  取消应答后仍需确认实体停止')
+        elif self.session.connected and not self.demo:
+            self.footer.setText('  等待实时状态更新')
+        else:
+            self.footer.setText('  离线编辑可用  ·  不自动连接，不启动原厂进程，不重放任务')
         while self.session.events:self.log(self.session.events.pop(0))
         self.canvas.update()
 

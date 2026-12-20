@@ -91,6 +91,11 @@ class SimulationGeorefTests(unittest.TestCase):
         self.assertEqual(neg['low_quality_heading']['stage'], 'heading')
         self.assertIn('heading_std_too_large', neg['low_quality_heading']['reasons'])
         self.assertIn('baseline_too_short', neg['low_quality_heading']['reasons'])
+        relaxed = neg['noisy_short_baseline_heading_relaxed']
+        self.assertEqual(relaxed['status'], 'POSE_READY', relaxed)
+        self.assertEqual(relaxed['yaw_source'], 'dual_antenna_heading')
+        self.assertIn('relaxed_dual_antenna_heading_used', relaxed['warnings'])
+        self.assertLess(relaxed['position_error_m'], 0.35)
         self.assertEqual(neg['simulation_georef_in_production_mode']['status'], 'REFUSED')
         self.assertEqual(neg['no_fix']['stage'], 'fix')
 
@@ -117,6 +122,35 @@ class InitialPoseEdgeTests(unittest.TestCase):
             self.assertEqual(res['status'], 'REFUSED')
             self.assertEqual(res['stage'], 'heading')
             self.assertIsNone(res['pose'])
+
+    def test_relaxed_heading_accepts_noisy_short_baseline_with_warnings(self):
+        ext_path = ROOT / 'rtk_stage1/config/gnss_extrinsics_sim.yaml'
+        report, data, doc = simulation.run_simulation_scenario(ext_path, outdir=None)
+        extr = extrinsics.load_extrinsics(ext_path)
+        fix = dict(position_valid=True, fix_type='RTK_FIXED', gga_quality=4,
+                   latitude_deg=40.2, longitude_deg=116.24, ellipsoid_height_m=50.0)
+        noisy = dict(valid=True, heading_deg=259.6, heading_std_deg=18.6,
+                     baseline_length_m=0.085, solution_status='SOL_COMPUTED',
+                     solution_type='NARROW_INT')
+        relaxed = initial_pose.compute_initial_pose(fix, noisy, doc, extr,
+                                                    allow_simulation_test=True)
+        self.assertEqual(relaxed['status'], 'POSE_READY', relaxed)
+        self.assertEqual(relaxed['diagnostics']['yaw_source'], 'dual_antenna_heading')
+        self.assertIn('relaxed_dual_antenna_heading_used', relaxed['warnings'])
+        strict_cfg = dict(heading_mode='strict')
+        strict = initial_pose.compute_initial_pose(fix, noisy, doc, extr,
+                                                   config=strict_cfg,
+                                                   allow_simulation_test=True)
+        self.assertEqual(strict['status'], 'REFUSED')
+        self.assertEqual(strict['stage'], 'heading')
+        self.assertIn('heading_std_too_large', strict['reasons'])
+        self.assertIn('baseline_too_short', strict['reasons'])
+        fallback = initial_pose.compute_initial_pose(
+            fix, dict(valid=False), doc, extr,
+            config=dict(heading_mode='fallback', fallback_map_yaw_deg=90.0),
+            allow_simulation_test=True)
+        self.assertEqual(fallback['status'], 'POSE_READY', fallback)
+        self.assertEqual(fallback['diagnostics']['yaw_source'], 'fallback_map_yaw')
 
 
 if __name__ == '__main__':

@@ -42,9 +42,18 @@ class RtkPoseInitializer(Node):
         self.declare_parameter('required_consecutive_fixes', 3)
         self.declare_parameter('max_fix_age_s', 5.0)
         self.declare_parameter('max_heading_age_s', 5.0)
-        self.declare_parameter('heading_max_std_deg', 5.0)
-        self.declare_parameter('heading_min_baseline_m', 0.2)
-        self.declare_parameter('heading_solution_types', 'NARROW_INT')
+        self.declare_parameter('heading_mode', 'relaxed')  # relaxed | strict | fallback
+        self.declare_parameter('heading_max_std_deg', 30.0)
+        self.declare_parameter('heading_min_baseline_m', 0.05)
+        self.declare_parameter('heading_solution_types', 'NARROW_INT,NARROW_FLOAT')
+        self.declare_parameter('strict_heading_max_std_deg', 5.0)
+        self.declare_parameter('strict_heading_min_baseline_m', 0.2)
+        self.declare_parameter('strict_heading_solution_types', 'NARROW_INT')
+        self.declare_parameter('heading_smooth_samples', 5)
+        self.declare_parameter('allow_assumed_extrinsics', True)
+        self.declare_parameter('assumed_antenna_uncertainty_m', 0.5)
+        self.declare_parameter('fallback_map_yaw_deg', '')
+        self.declare_parameter('fallback_yaw_uncertainty_deg', 45.0)
         self.declare_parameter('level_uncertainty_deg', 5.0)
         self.declare_parameter('publish_once', True)
         self.declare_parameter('confirm_ndt', True)
@@ -62,11 +71,26 @@ class RtkPoseInitializer(Node):
         self.max_heading_age = float(p('max_heading_age_s').value)
         self.publish_once = bool(p('publish_once').value)
         self.confirm_ndt = bool(p('confirm_ndt').value)
+        fallback_yaw_raw = p('fallback_map_yaw_deg').value
+        try:
+            fallback_yaw = float(fallback_yaw_raw) if str(fallback_yaw_raw).strip() != '' else None
+        except (TypeError, ValueError):
+            fallback_yaw = None
+        self.allow_assumed_extrinsics = bool(p('allow_assumed_extrinsics').value)
+        self.heading_smooth_samples = max(1, int(p('heading_smooth_samples').value))
         self.config = dict(
             require_fix_type='RTK_FIXED',
+            heading_mode=str(p('heading_mode').value),
             heading_max_std_deg=float(p('heading_max_std_deg').value),
             heading_min_baseline_m=float(p('heading_min_baseline_m').value),
             heading_allowed_solution_types=[s.strip() for s in str(p('heading_solution_types').value).split(',') if s.strip()],
+            strict_heading_max_std_deg=float(p('strict_heading_max_std_deg').value),
+            strict_heading_min_baseline_m=float(p('strict_heading_min_baseline_m').value),
+            strict_heading_allowed_solution_types=[s.strip() for s in str(p('strict_heading_solution_types').value).split(',') if s.strip()],
+            allow_assumed_extrinsics=self.allow_assumed_extrinsics,
+            assumed_antenna_uncertainty_m=float(p('assumed_antenna_uncertainty_m').value),
+            fallback_map_yaw_deg=fallback_yaw,
+            fallback_yaw_uncertainty_deg=float(p('fallback_yaw_uncertainty_deg').value),
             level_uncertainty_deg=float(p('level_uncertainty_deg').value),
             max_fix_age_s=self.max_fix_age,
         )
@@ -78,6 +102,7 @@ class RtkPoseInitializer(Node):
         self.fix_receive_time = None
         self.heading = None
         self.heading_receive_time = None
+        self.heading_history = []
         self.gnss_time = None
         self.gnss_status_data = None
         self.gnss_status_receive_time = None
@@ -87,6 +112,7 @@ class RtkPoseInitializer(Node):
         self.refusal_reasons = []
         self.last_status_key = None
         self.last_status_publish_time = 0.0
+        self.pose_extra = {}
         self.ndf_confirmed = False
         self._setup_static_checks()
         self.create_subscription(NavSatFix, p('fix_topic').value, self.on_fix, 10)
@@ -139,12 +165,14 @@ class RtkPoseInitializer(Node):
             ok, reasons = geo_mod.validate_georeference(
                 self.georef_doc, pcd_path=(self.pcd_file or None),
                 extrinsics_doc=self.extrinsics_doc, require_real=False,
-                allow_simulation_test=self.allow_simulation_test)
+                allow_simulation_test=self.allow_simulation_test,
+                allow_assumed_extrinsics=self.allow_assumed_extrinsics)
         else:
             ok, reasons = geo_mod.validate_georeference(
                 self.georef_doc, pcd_path=pcd_path,
                 extrinsics_doc=self.extrinsics_doc, require_real=True,
-                allow_simulation_test=False)
+                allow_simulation_test=False,
+                allow_assumed_extrinsics=self.allow_assumed_extrinsics)
         if not ok:
             self._set_state('REFUSED_GEOREFERENCE', reasons)
             return
@@ -172,6 +200,8 @@ class RtkPoseInitializer(Node):
             'pose_published': self.published,
             'ndt_confirmed': self.ndf_confirmed,
         }
+        if self.pose_extra:
+            doc.update(self.pose_extra)
         if extra:
             doc.update(extra)
         key = json.dumps(doc, sort_keys=True)
@@ -217,6 +247,14 @@ class RtkPoseInitializer(Node):
             return
         self.heading = doc
         self.heading_receive_time = time.time()
+        try:
+            hval = float(doc.get('heading_deg'))
+            if doc.get('valid') and math.isfinite(hval):
+                self.heading_history.append((self.heading_receive_time, hval))
+                self.heading_history = [(t, v) for t, v in self.heading_history
+                                        if self.heading_receive_time - t <= 30.0][-self.heading_smooth_samples:]
+        except (TypeError, ValueError):
+            pass
 
     def on_gnss_status(self, msg):
         try:
@@ -273,8 +311,19 @@ class RtkPoseInitializer(Node):
         fix['gga_quality'] = self.gnss_status_data.get('gga_quality')
         if self.gnss_time:
             fix['gnss_time'] = self.gnss_time
+        heading_eff = dict(self.heading)
+        if self.heading_smooth_samples > 1 and len(self.heading_history) > 1:
+            # circular mean of recent valid heading samples (static/near-static noise reduction)
+            import math as _math
+            vals = [v for _, v in self.heading_history[-self.heading_smooth_samples:]]
+            sx = sum(_math.sin(_math.radians(v)) for v in vals)
+            cx = sum(_math.cos(_math.radians(v)) for v in vals)
+            if _math.hypot(sx, cx) > 1e-9:
+                heading_eff['heading_deg'] = _math.degrees(_math.atan2(sx, cx)) % 360.0
+                heading_eff['heading_smoothed'] = True
+                heading_eff['heading_smooth_samples_used'] = len(vals)
         result = init_mod.compute_initial_pose(
-            fix, self.heading, self.georef_doc, self.extrinsics_doc,
+            fix, heading_eff, self.georef_doc, self.extrinsics_doc,
             config=self.config, pcd_path=self.pcd_path,
             allow_simulation_test=self.test_mode)
         if result.get('status') != 'POSE_READY':
@@ -317,11 +366,19 @@ class RtkPoseInitializer(Node):
         self.initialpose_pub.publish(msg)
         self.published = True
         self._set_state('POSE_PUBLISHED', [])
-        self.publish_status(force=True, extra={
+        diag = result.get('diagnostics') or {}
+        self.pose_extra = {
             'pose_ready': True,
             'georeference_status': self.georef_doc.get('status'),
             'pose_stamp_s': stamp,
-        })
+            'yaw_source': diag.get('yaw_source'),
+            'heading_mode': diag.get('heading_mode'),
+            'extrinsics_status': diag.get('extrinsics_status'),
+            'extrinsics_assumed_zero': diag.get('extrinsics_assumed_zero'),
+            'warnings': result.get('warnings', []),
+            'assumptions': result.get('assumptions', []),
+        }
+        self.publish_status(force=True, extra=self.pose_extra)
         self.get_logger().info('published initial pose on %s (map_id=%s)' % (
             self.initialpose_topic, self.map_id))
 

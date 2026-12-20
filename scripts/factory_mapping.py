@@ -11,11 +11,13 @@ from pathlib import Path
 import re
 import selectors
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -28,6 +30,9 @@ PROJECT = '/home/ysc/lite3_patrol_project'
 FACTORY = '/home/ysc/lite_cog_ros2'
 SUFFIXES = ('pcd', 'pgm', 'yaml')
 UI_EVENT = 'LITE3_MAPPING_EVENT '
+SIDECAR_SCRIPT = PROJECT + '/rtk_stage1/scripts/stage1_cli.py'
+RTK_EXTRINSICS = ROOT / 'rtk_stage1/config/gnss_extrinsics.yaml'
+RTK_GEOREF_SCRIPT = ROOT / 'rtk_stage1/scripts/build_georeference.py'
 
 PREFLIGHT = r'''
 set -eo pipefail
@@ -249,14 +254,15 @@ def connection(robot=ROBOT, key='', ui_worker=False):
                 with suppress(OSError, subprocess.TimeoutExpired):
                     subprocess.run(['ssh', *options, '-O', 'exit', robot], env=env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   check=False, timeout=5)
+                                   check=False, timeout=5, start_new_session=True)
 
 
 def ssh(link, argv, *, source=None, response=False, terminal=False, check=True):
     return subprocess.run(link.command(argv, terminal), env=link.env,
                           input=source, stdout=subprocess.PIPE if response else None,
                           stderr=subprocess.PIPE if response else None,
-                          text=True, check=check, timeout=None if terminal else 240)
+                          text=True, check=check, timeout=None if terminal else 240,
+                          start_new_session=True)
 
 
 def remote_json(options, source, *args):
@@ -270,10 +276,198 @@ def remote_json(options, source, *args):
 
 def scp(link, sources, destination):
     subprocess.run(['scp', *link.options, '--', *map(str, sources), str(destination)],
-                   env=link.env, check=True, timeout=900)
+                   env=link.env, check=True, timeout=900, start_new_session=True)
 
 
-def ui_capture(link, argv, log_path, report, commands, request_save):
+def sidecar_request(link, *args):
+    proc = ssh(link, ['python3', SIDECAR_SCRIPT, 'ui-sidecar', *[str(a) for a in args]],
+               response=True, check=False)
+    text = (proc.stdout or '').strip()
+    data = None
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        idx = text.find('{')
+        if idx >= 0:
+            try:
+                data = json.loads(text[idx:])
+            except ValueError:
+                data = None
+    if proc.returncode != 0 or not isinstance(data, dict) or data.get('ok') is False or data.get('error'):
+        if isinstance(data, dict):
+            detail = data.get('message') or data.get('error') or text
+        else:
+            detail = (proc.stderr or '').strip() or text or f'Jetson 命令退出，状态 {proc.returncode}'
+        raise RuntimeError('RTK 记录：' + detail)
+    return data
+
+
+REMOTE_HASHES = r"""
+import hashlib, json, os, sys
+base, expected = sys.argv[1], json.loads(sys.argv[2])
+out = {}
+for name in expected:
+    path = os.path.join(base, name)
+    if not os.path.isfile(path) or os.path.islink(path):
+        out[name] = None
+        continue
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    out[name] = digest.hexdigest()
+print(json.dumps(out))
+"""
+
+
+def scp_download(link, remote_path, local_path, recursive=False, check=True):
+    cmd = ['scp', *(['-r'] if recursive else []), *link.options, '--',
+           link.robot + ':' + str(remote_path), str(local_path)]
+    return subprocess.run(cmd, env=link.env, capture_output=True, text=True,
+                          timeout=300, check=check, start_new_session=True)
+
+
+def finalize_rtk_ui(root, name, options, state, report):
+    """Fetch recorded RTK/LIO data, build map georeference, and upload the RTK map package."""
+    root = Path(root)
+    rtk = state.get('rtk') or {}
+    out_dir = root / 'rtk'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stop = rtk.get('stop') or {}
+    remote_dir = rtk.get('remote_dir') or stop.get('out_dir')
+    result = dict(ok=False, map_id=name, data_source='REAL_MAPPING_SESSION',
+                  outdoor_session=True, local_dir=str(out_dir),
+                  remote_dir=remote_dir, stop_counts=stop.get('counts'),
+                  bag=stop.get('bag'))
+    report('RTK_ANALYZING', '下载 RTK/LIO 同步记录并计算地图地理参考（SE(3) 配准）')
+    try:
+        if not remote_dir:
+            raise RuntimeError('缺少机载 RTK 记录目录')
+        session = out_dir / 'session'
+        if session.exists():
+            shutil.rmtree(session)
+        session.mkdir(parents=True)
+        scp_download(options, remote_dir + '/recorded', session, recursive=True, check=True)
+        if not (session / 'recorded').is_dir():
+            raise RuntimeError('未下载到机载 RTK 记录目录')
+        for fname in ('metadata.json', 'stop_result.json', 'bag_watch.json'):
+            scp_download(options, remote_dir + '/' + fname, out_dir / fname, check=False)
+        session_meta = dict(
+            schema_version='rtk-stage1/session_metadata/1', map_id=name,
+            map_version=state.get('batch') or name,
+            data_source='REAL_MAPPING_SESSION', mapping_session=name,
+            outdoor_session=True, outdoor_confirmed_by_operator=True,
+            georeference_eligible=True, source='ui_factory_mapping',
+            ui_batch=state.get('batch'), ui_ticket=state.get('ticket'),
+            remote_rtk_dir=remote_dir,
+            created_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            note='UI factory mapping with outdoor RTK-assisted recording (RTK mapping outdoors only).')
+        (session / 'metadata.json').write_text(
+            json.dumps(session_meta, ensure_ascii=False, indent=2) + '\n')
+        pcd = root / 'input' / (name + '.pcd')
+        if not pcd.is_file():
+            raise RuntimeError('缺少本次地图 PCD：' + str(pcd))
+        if not RTK_EXTRINSICS.is_file():
+            raise RuntimeError('缺少 RTK 外参配置：' + str(RTK_EXTRINSICS))
+        cmd = [sys.executable, str(RTK_GEOREF_SCRIPT),
+               '--session-dir', str(session), '--recorder-dir', str(session / 'recorded'),
+               '--extrinsics', str(RTK_EXTRINSICS), '--pcd', str(pcd),
+               '--out-dir', str(out_dir), '--map-id', name,
+               '--map-version', state.get('batch') or name,
+               '--outdoor', '--data-source', 'REAL_MAPPING_SESSION']
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=240)
+        georef_path = out_dir / 'map_georeference.yaml'
+        doc = None
+        if georef_path.is_file():
+            try:
+                doc = yaml.safe_load(georef_path.read_text())
+            except (OSError, ValueError):
+                doc = None
+        if not isinstance(doc, dict):
+            tail = ((proc.stderr or '') + ' ' + (proc.stdout or '')).strip()[-500:]
+            raise RuntimeError('地理参考生成失败（退出码 %s）%s' % (proc.returncode, (': ' + tail) if tail else ''))
+        status = doc.get('status')
+        reasons = doc.get('rejection_reasons') or []
+        result.update(status=status, reasons=reasons, georef=str(georef_path),
+                      assumptions=doc.get('assumptions') or [], warnings=doc.get('warnings') or [],
+                      extrinsics_status=(doc.get('extrinsics') or {}).get('status'),
+                      georeference_eligible=doc.get('georeference_eligible'))
+        registration = doc.get('registration') or {}
+        metrics = registration.get('metrics') or {}
+        result['alignment'] = dict(samples=registration.get('samples'),
+                                   inlier_count=metrics.get('inlier_count'),
+                                   outlier_count=metrics.get('outlier_count'),
+                                   rmse_m=metrics.get('rmse_m'), p95_m=metrics.get('p95_m'),
+                                   inlier_ratio=metrics.get('inlier_ratio'))
+        if status not in ('VALID', 'SIMULATION_ONLY'):
+            detail = 'RTK 地理参考 %s%s' % (
+                status or '未知', ('（' + ','.join(str(r) for r in reasons) + '）') if reasons else '')
+            result['ok'] = False
+            result['error'] = detail
+            (out_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+            report('RTK_WARNING', detail)
+            return result
+        # Normalize map package PCD path relative to the package (hash unchanged).
+        doc.setdefault('pcd', {})
+        doc['pcd']['original_path'] = doc['pcd'].get('path')
+        doc['pcd']['path'] = 'lite3.pcd'
+        with georef_path.open('w') as stream:
+            yaml.safe_dump(doc, stream, sort_keys=False, allow_unicode=True)
+        if not (out_dir / 'lite3.pcd').is_file() or flow.digest(out_dir / 'lite3.pcd') != flow.digest(pcd):
+            raise RuntimeError('地理参考包 PCD 与本次建图 PCD 不一致')
+        pkg = out_dir / 'map_package'
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        pkg.mkdir()
+        for fname in ('map_georeference.yaml', 'gnss_extrinsics.yaml', 'lio_trajectory.csv',
+                      'rtk_trajectory.csv', 'matched_trajectory.csv', 'alignment_report.json',
+                      'alignment_preview.png', 'lite3.pcd'):
+            src = out_dir / fname
+            if src.is_file():
+                shutil.copyfile(src, pkg / fname)
+        for ext in ('pgm', 'yaml'):
+            src = root / 'output' / (name + '.' + ext)
+            if src.is_file():
+                shutil.copyfile(src, pkg / (name + '.' + ext))
+        if not (pkg / 'map_georeference.yaml').is_file() or not (pkg / 'lite3.pcd').is_file():
+            raise RuntimeError('RTK 地理参考包不完整')
+        hashes = {p.name: flow.digest(p) for p in sorted(pkg.iterdir()) if p.is_file()}
+        remote_map_dir = PROJECT + '/rtk_stage1/maps/' + name
+        ssh(options, ['mkdir', '-p', remote_map_dir])
+        files = [str(p) for p in sorted(pkg.iterdir()) if p.is_file()]
+        subprocess.run(['scp', *options.options, '--', *files, options.robot + ':' + remote_map_dir + '/'],
+                       env=options.env, check=True, timeout=300, start_new_session=True)
+        remote_hashes = remote_json(options, REMOTE_HASHES, remote_map_dir, json.dumps(hashes))
+        if remote_hashes != hashes:
+            raise RuntimeError('RTK 地理参考上传校验失败：文件名或 SHA256 不一致')
+        sync_record = dict(phase='synced', map_id=name, remote_dir=remote_map_dir,
+                           files=hashes, time=time.time())
+        (out_dir / 'rtk_sync_result.json').write_text(
+            json.dumps(sync_record, ensure_ascii=False, indent=2) + '\n')
+        result.update(ok=True, files=hashes, remote_map_dir=remote_map_dir)
+        (out_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+        samples = registration.get('samples')
+        rmse = metrics.get('rmse_m')
+        summary = '状态 %s · 匹配 %s 样本 · RMSE %s m' % (
+            status, samples if samples is not None else '?',
+            ('%.3f' % rmse) if isinstance(rmse, (int, float)) else '?')
+        if result['assumptions']:
+            summary += ' · 含估算/假设外参（%s）' % ','.join(str(a) for a in result['assumptions'][:3])
+        report('RTK_GEOREF', summary)
+        report('RTK_COMPLETED', '地图 %s 的 RTK 地理参考已上传：%s' % (name, remote_map_dir))
+        return result
+    except Exception as error:
+        detail = 'RTK 地理参考处理失败：' + str(error)
+        result.update(ok=False, error=str(error))
+        try:
+            (out_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+        except OSError:
+            pass
+        report('RTK_WARNING', detail)
+        return result
+
+
+def ui_capture(link, argv, log_path, report, commands, request_save, tick=None):
     """Request normal shutdown through the verified remote wrapper."""
     native_started = imu_done = first_cloud = ready = stop_requested = stop_sent = False
     output = b''
@@ -281,12 +475,13 @@ def ui_capture(link, argv, log_path, report, commands, request_save):
     with log_path.open('ab', buffering=0) as log, selectors.DefaultSelector() as selector:
         with subprocess.Popen(link.command(argv, terminal=True), env=link.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, bufsize=0) as process:
+                              stderr=subprocess.STDOUT, bufsize=0,
+                              start_new_session=True) as process:
             selector.register(process.stdout, selectors.EVENT_READ, 'output')
             selector.register(commands, selectors.EVENT_READ, 'commands')
             output_open = True
             while output_open:
-                for key, _ in selector.select():
+                for key, _ in selector.select(timeout=1.0 if tick else None):
                     data = os.read(key.fd, 8192)
                     if key.data == 'commands':
                         if data:
@@ -310,6 +505,11 @@ def ui_capture(link, argv, log_path, report, commands, request_save):
                             if not ready and imu_done and first_cloud and not stop_requested:
                                 ready = True
                                 report('SCANNING', '初始化完成，可以遥控扫图。停稳后点击结束建图并生成地图')
+                if tick:
+                    try:
+                        tick()
+                    except Exception:
+                        pass
                 if output_open and native_started and stop_requested and not stop_sent:
                     stop_requested = False
                     controls = b''
@@ -448,8 +648,11 @@ def save_active(root, name, link):
         print('Jetson 三件套已校验，巡检控制台地图已就绪：' + str(yaml_path), flush=True)
 
 
-def run_batch(root, name, options, resume, *, report=lambda *_: None, commands=None):
+def run_batch(root, name, options, resume, *, report=lambda *_: None, commands=None,
+              rtk=False, rtk_outdoor=False):
     manifest = root / 'manifest.json'
+    if rtk and not rtk_outdoor:
+        raise ValueError('RTK 建图仅限室外使用，需显式确认室外模式')
     if not resume:
         report('CHECKING', '检查 Jetson、原厂雷达和 IMU')
         print('正在检查 Jetson 以及原厂建图入口', flush=True)
@@ -465,49 +668,121 @@ def run_batch(root, name, options, resume, *, report=lambda *_: None, commands=N
             state = batch_state(root, name, options.robot)
             done = flow.completed_map_yaml(root)
             if done is not None:
+                if (state.get('rtk') or {}).get('enabled') and not (state.get('rtk') or {}).get('finalized'):
+                    rtk_result = finalize_rtk_ui(root, name, options, state, report)
+                    state.setdefault('rtk', {})['result'] = rtk_result
+                    state['rtk']['finalized'] = True
+                    flow.atomic_json(manifest, state, True)
                 return done
         for directory in ('input', 'logs', 'output', 'validation', 'sync'):
             (root / directory).mkdir(exist_ok=True)
-        if not resume:
-            state = dict(name=name, robot=options.robot, ticket=uuid.uuid4().hex, stage='MAPPING')
-            flow.atomic_json(manifest, state, True)
-            print('保持静止，等待 IMU Initial Done 和点云输出。扫完停稳后按一次 Ctrl+C 保存。',
-                  flush=True)
-            argv = ['bash', '-c', START_MAPPING, 'factory-mapping', PROJECT, name, state['ticket']]
-            report('MAPPING', '传感器已就绪，正在启动原厂 Faster-LIO')
-            if commands is None:
-                ssh(options, argv, terminal=True, check=False)
-            else:
-                ui_capture(options, argv, root / 'logs/factory_capture.log', report, commands,
-                           lambda: request_capture_save(options, name, state['ticket']))
-        report('READING_CAPTURE', '核对本次 PCD 和原地图恢复记录')
-        artifact = state.get('artifact')
-        if artifact is None:
-            artifact = remote_json(options, READ_CAPTURE, PROJECT, name, state['ticket'])
-            check_capture(artifact, name)
-            state.update(batch=artifact['batch'], artifact=artifact, stage='PCD_SAVED')
-            flow.atomic_json(manifest, state, True)
-        else:
-            check_capture(artifact, name)
-        print('PCD_SAVED=' + artifact['path'], flush=True)
-        report('PCD_SAVED', artifact['path'])
-        report('PCD_DOWNLOADING', '下载并核验本次 PCD')
-        download(root, artifact, options)
-        print('PCD 校验通过 ·', artifact['points'], '点', artifact['sha256'], flush=True)
-        report('PCD_VERIFIED', f"{artifact['points']:,} 点 · SHA256 {artifact['sha256']}")
-        record = convert(root, artifact, report)
-        print(flow.summary(record), '\nMap Server 逐格差异 0', flush=True)
-        report('MAP_VALIDATED', flow.summary(record) + '\nMap Server 逐格差异 0')
-        print('正在暂存并校验 Jetson 地图三件套', flush=True)
-        report('JETSON_SYNCING', '暂存并校验 Jetson 地图三件套')
-        install(root, artifact, record['files'], options)
-        state['stage'] = 'COMPLETED'
-        flow.atomic_json(manifest, state, True)
-        result = flow.completed_map_yaml(root)
-        if result is None:
-            raise ValueError('已同步，但未生成可供 UI 读取的批次')
-        return result
+        rtk_requested = bool(rtk or (isinstance(state.get('rtk'), dict) if resume else False)
+                             and ((state.get('rtk') or {}).get('enabled') if resume else False))
+        sidecar_started = False
+        sidecar_stopped = False
+        try:
+            if not resume:
+                state = dict(name=name, robot=options.robot, ticket=uuid.uuid4().hex, stage='MAPPING')
+                if rtk:
+                    state['rtk'] = dict(enabled=True, outdoor_confirmed=True,
+                                        token=state['ticket'])
+                flow.atomic_json(manifest, state, True)
+                if rtk:
+                    report('RTK_CHECKING', '检查 Jetson 室外 RTK 服务、串口与 RTK Fixed 固定解')
+                    start_res = sidecar_request(options, 'start', '--name', name,
+                                                '--token', state['ticket'], '--outdoor')
+                    sidecar_started = True
+                    state['rtk'].update(
+                        token=state['ticket'], remote_dir=start_res.get('out_dir'),
+                        started_utc=start_res.get('started_utc'),
+                        snapshot=start_res.get('snapshot'))
+                    flow.atomic_json(manifest, state, True)
+                    report('RTK_RECORDING', '室外 RTK 辅助建图已启动：同步记录 Faster-LIO 轨迹与 GNSS/RTK 数据')
+                print('保持静止，等待 IMU Initial Done 和点云输出。扫完停稳后按一次 Ctrl+C 保存。',
+                      flush=True)
+                argv = ['bash', '-c', START_MAPPING, 'factory-mapping', PROJECT, name, state['ticket']]
+                report('MAPPING', '传感器已就绪，正在启动原厂 Faster-LIO')
+                rtk_tick = None
+                if rtk:
+                    last_tick = [0.0]
 
+                    def rtk_tick():
+                        now = time.monotonic()
+                        if now - last_tick[0] < 3.0:
+                            return
+                        last_tick[0] = now
+                        try:
+                            st = sidecar_request(options, 'status', '--token', state['ticket'])
+                        except Exception:
+                            return
+                        snap = st.get('snapshot') or {}
+                        counts = st.get('counts') or {}
+                        diff = snap.get('diff_age_s')
+                        report('RTK_STATUS', 'RTK 状态：%s · 卫星 %s · 差分 %s s · 轨迹 %s 条 / RTK %s 条' % (
+                            snap.get('fix_type') or '未知',
+                            snap.get('satellites_used') if snap.get('satellites_used') is not None else '-',
+                            ('%.1f' % diff) if isinstance(diff, (int, float)) else '-',
+                            counts.get('odometry', 0), counts.get('fix', 0)))
+                if commands is None:
+                    ssh(options, argv, terminal=True, check=False)
+                else:
+                    ui_capture(options, argv, root / 'logs/factory_capture.log', report, commands,
+                               lambda: request_capture_save(options, name, state['ticket']),
+                               tick=rtk_tick)
+            if rtk_requested:
+                token = (state.get('rtk') or {}).get('token') or state['ticket']
+                try:
+                    stop_res = sidecar_request(options, 'stop', '--token', token)
+                    state.setdefault('rtk', {})['stop'] = stop_res
+                    sidecar_stopped = True
+                    flow.atomic_json(manifest, state, True)
+                    counts = stop_res.get('counts') or {}
+                    report('RTK_STATUS', 'RTK 记录已停止：轨迹 %s 条 / RTK 样本 %s 条' % (
+                        counts.get('odometry', '?'), counts.get('fix', '?')))
+                except Exception as error:
+                    report('RTK_WARNING', '停止 RTK 记录失败：' + str(error))
+                    state.setdefault('rtk', {})['stop_error'] = str(error)
+                    flow.atomic_json(manifest, state, True)
+                    sidecar_stopped = True
+            report('READING_CAPTURE', '核对本次 PCD 和原地图恢复记录')
+            artifact = state.get('artifact')
+            if artifact is None:
+                artifact = remote_json(options, READ_CAPTURE, PROJECT, name, state['ticket'])
+                check_capture(artifact, name)
+                state.update(batch=artifact['batch'], artifact=artifact, stage='PCD_SAVED')
+                flow.atomic_json(manifest, state, True)
+            else:
+                check_capture(artifact, name)
+            print('PCD_SAVED=' + artifact['path'], flush=True)
+            report('PCD_SAVED', artifact['path'])
+            report('PCD_DOWNLOADING', '下载并核验本次 PCD')
+            download(root, artifact, options)
+            print('PCD 校验通过 ·', artifact['points'], '点', artifact['sha256'], flush=True)
+            report('PCD_VERIFIED', f"{artifact['points']:,} 点 · SHA256 {artifact['sha256']}")
+            record = convert(root, artifact, report)
+            print(flow.summary(record), '\nMap Server 逐格差异 0', flush=True)
+            report('MAP_VALIDATED', flow.summary(record) + '\nMap Server 逐格差异 0')
+            print('正在暂存并校验 Jetson 地图三件套', flush=True)
+            report('JETSON_SYNCING', '暂存并校验 Jetson 地图三件套')
+            install(root, artifact, record['files'], options)
+            if rtk_requested:
+                rtk_result = finalize_rtk_ui(root, name, options, state, report)
+                state.setdefault('rtk', {})['result'] = rtk_result
+                state['rtk']['finalized'] = True
+                flow.atomic_json(manifest, state, True)
+            state['stage'] = 'COMPLETED'
+            flow.atomic_json(manifest, state, True)
+            result = flow.completed_map_yaml(root)
+            if result is None:
+                raise ValueError('已同步，但未生成可供 UI 读取的批次')
+            return result
+        finally:
+            if sidecar_started and not sidecar_stopped:
+                try:
+                    token = (state.get('rtk') or {}).get('token') or state.get('ticket')
+                    sidecar_request(options, 'stop', '--token', token)
+                except Exception:
+                    pass
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -519,7 +794,11 @@ def main():
     parser.add_argument('--ui-worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--robot', default=ROBOT, help=argparse.SUPPRESS)
     parser.add_argument('--key', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--rtk', action='store_true', help='启用室外 RTK 辅助建图（同步记录 RTK 与 Faster-LIO 并生成地理参考）')
+    parser.add_argument('--rtk-outdoor', action='store_true', help='确认在室外使用 RTK 辅助建图（仅室外支持）')
     args = parser.parse_args()
+    if args.rtk and not args.rtk_outdoor:
+        parser.error('RTK 建图仅限室外使用，需显式添加 --rtk-outdoor 确认')
     if (args.resume or args.save_active) and not args.name:
         parser.error('--resume 和 --save-active 需要指定地图名称')
     name = validate_name(args.name or datetime.now().strftime('lite3_indoor_%Y%m%d_%H%M%S'))
@@ -548,6 +827,8 @@ def main():
         retry_args += ['--robot', robot]
     if args.key:
         retry_args += ['--key', args.key]
+    if args.rtk:
+        retry_args += ['--rtk', '--rtk-outdoor']
 
     def ui_event(stage, detail):
         if args.ui_worker:
@@ -556,7 +837,8 @@ def main():
     try:
         with connection(robot, args.key, args.ui_worker) as options:
             yaml_path = run_batch(root, name, options, args.resume, report=ui_event,
-                                  commands=sys.stdin.buffer if args.ui_worker else None)
+                                  commands=sys.stdin.buffer if args.ui_worker else None,
+                                  rtk=args.rtk, rtk_outdoor=args.rtk_outdoor)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         if (root / 'manifest.json').is_file():
             print('已保留本次批次。恢复命令：' + shlex.join(retry_args), file=sys.stderr)

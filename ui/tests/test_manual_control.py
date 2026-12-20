@@ -18,11 +18,12 @@ class ManualControlTests(unittest.TestCase):
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
 
     def test_lease_rejects_invalid_speeds_and_expired_data(self):
-        now=[10.];lease=ManualLease(lambda:now[0]);lease.update(.15,.3,10.3)
-        self.assertEqual(lease.current(),(.15,.3));now[0]=10.31;self.assertEqual(lease.current(),(0.,0.))
-        for x,y in [(float('nan'),0),(.16,0),(0,.31),(True,0)]:
-            with self.assertRaises((ValueError,TypeError)):velocity(x,y)
-        with self.assertRaises(ValueError):lease.update(0.,0.,10.2)
+        now=[10.];lease=ManualLease(lambda:now[0]);lease.update(.15,-.12,.3,10.3)
+        self.assertEqual(lease.current(),(.15,-.12,.3));now[0]=10.31;self.assertEqual(lease.current(),(0.,0.,0.))
+        self.assertEqual(velocity(.5,.5,1.0),(.5,.5,1.0))
+        for x,y,yaw in [(float('nan'),0,0),(.51,0,0),(0,.51,0),(0,0,1.01),(True,0,0),(0,True,0)]:
+            with self.assertRaises((ValueError,TypeError)):velocity(x,y,yaw)
+        with self.assertRaises(ValueError):lease.update(0.,0.,0.,10.2)
 
     def test_ui_thread_limits_do_not_leak_into_factory_children(self):
         import json
@@ -37,9 +38,17 @@ class ManualControlTests(unittest.TestCase):
         now=[10.];s=ManualSupervisor(lambda:now[0]);s.phase='armed';s.arm_id='test';s.nonces.append(('nonce',10.));s._write=Mock()
         command=dict(arm_id='test',manual_token='nonce',sequence=1,x=.15,yaw=0.)
         s.drive(command);s._write.assert_called_once()
+        self.assertEqual(s._write.call_args.args[0]['y'],0.)
         with self.assertRaises(ValueError):s.drive(command)
         now[0]=10.4;command['sequence']=2
         with self.assertRaises(ValueError):s.drive(command)
+
+    def test_lateral_velocity_is_forwarded_and_bounded(self):
+        now=[10.];s=ManualSupervisor(lambda:now[0]);s.phase='armed';s.arm_id='test';s.nonces.append(('nonce',10.));s._write=Mock()
+        s.drive(dict(arm_id='test',manual_token='nonce',sequence=1,x=0.,y=-.15,yaw=0.))
+        self.assertEqual(s._write.call_args.args[0]['y'],-.15)
+        with self.assertRaises(ValueError):
+            s.drive(dict(arm_id='test',manual_token='nonce',sequence=2,x=0.,y=-.51,yaw=0.))
 
     def test_guard_crash_keeps_takeover_blocked_until_zero_fallback_completes(self):
         from unittest.mock import patch
@@ -109,6 +118,34 @@ class ManualControlTests(unittest.TestCase):
             event=QKeyEvent(QEvent.KeyRelease,Qt.Key_Space,Qt.NoModifier)
             self.assertTrue(panel.eventFilter(panel,event));self.assertEqual(out[-1]['x'],0.)
             self.assertFalse(panel.keys)
+        finally:panel.shutdown();host.close()
+
+    def test_strafe_keys_and_speed_buttons_adjust_by_step(self):
+        host,panel,s,out=self.panel()
+        try:
+            self.arm_fake(panel)
+            self.assertEqual(panel.speed,.15)
+            for key in (Qt.Key_Space,Qt.Key_Q):
+                self.assertTrue(panel.eventFilter(panel,QKeyEvent(QEvent.KeyPress,key,Qt.NoModifier)))
+            self.assertEqual(out[-1]['x'],0.);self.assertEqual(out[-1]['y'],.15);self.assertEqual(out[-1]['yaw'],0.)
+            panel.eventFilter(panel,QKeyEvent(QEvent.KeyRelease,Qt.Key_Q,Qt.NoModifier))
+            self.assertEqual(out[-1]['y'],0.)
+            panel.eventFilter(panel,QKeyEvent(QEvent.KeyPress,Qt.Key_E,Qt.NoModifier))
+            self.assertEqual(out[-1]['y'],-.15)
+            panel.fast_button.click();self.assertEqual(panel.speed,.2)
+            self.assertIn('0.20 m/s',panel.status.text())
+            panel.drive();self.assertAlmostEqual(out[-1]['y'],-.2)
+            panel.keys={Qt.Key_Space,Qt.Key_W,Qt.Key_A};panel.drive()
+            self.assertAlmostEqual(out[-1]['x'],.2);self.assertAlmostEqual(out[-1]['yaw'],.4)
+            panel.slow_button.click();self.assertEqual(panel.speed,.15)
+            panel.drive();self.assertAlmostEqual(out[-1]['x'],.15);self.assertAlmostEqual(out[-1]['yaw'],.3)
+            for _ in range(5):panel.slow_button.click()
+            self.assertEqual(panel.speed,.05);self.assertFalse(panel.slow_button.isEnabled())
+            self.assertTrue(panel.fast_button.isEnabled())
+            for _ in range(20):panel.fast_button.click()
+            self.assertEqual(panel.speed,.5);self.assertFalse(panel.fast_button.isEnabled())
+            self.assertTrue(panel.slow_button.isEnabled())
+            panel.drive();self.assertAlmostEqual(out[-1]['x'],.5);self.assertAlmostEqual(out[-1]['yaw'],1.0)
         finally:panel.shutdown();host.close()
 
     def test_typing_in_an_input_does_not_drive_and_focus_loss_disarms(self):

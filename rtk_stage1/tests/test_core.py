@@ -101,6 +101,21 @@ class ExtrinsicsTests(unittest.TestCase):
         with self.assertRaises(extrinsics.ExtrinsicsError):
             extrinsics.get_transforms(self.template, allow_simulation=True)
 
+    def test_template_allowed_as_assumed_zero(self):
+        tr = extrinsics.get_transforms(self.template, allow_assumed=True)
+        self.assertTrue(tr['assumed_zero'])
+        self.assertTrue(tr['unconfirmed'])
+        self.assertEqual(tr['status'], 'ASSUMED_ZERO_UNCONFIRMED')
+        # Estimated offset from Mid-360 official extrinsic: (0.187-0.20, 0, 0.400+0.30)
+        self.assertTrue(np.allclose(tr['t_base_antenna'], [-0.013, 0.0, 0.700]))
+        self.assertTrue(np.allclose(tr['antenna_uncertainty_m'], [0.10, 0.10, 0.10]))
+        self.assertTrue(np.allclose(tr['q_base_body'], [0, 0, 0, 1]))
+        self.assertEqual(tr['baseline_yaw_offset_deg'], 0.0)
+        self.assertIn('primary_antenna_offset_unconfirmed_from_config', tr['assumptions'])
+        self.assertIn('extrinsics_confirmed_false', tr['assumptions'])
+        with self.assertRaises(extrinsics.ExtrinsicsError):
+            extrinsics.get_transforms(self.template)
+
     def test_simulation_only_extrinsics(self):
         with self.assertRaises(extrinsics.ExtrinsicsError):
             extrinsics.get_transforms(self.sim, allow_simulation=False)

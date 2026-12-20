@@ -37,16 +37,33 @@ registration:
   min_extent_m: 1.0
   min_triangle_area_m2: 0.25
 
+extrinsics:
+  # Practical default for constrained hardware: allow explicit assumed-zero offsets
+  # if extrinsics are not measured/confirmed (recorded in georeference + warnings).
+  allow_assumed_zero: true
+  assumed_antenna_uncertainty_m: 0.5
+
 heading:
-  max_std_deg: 5.0
-  min_baseline_m: 0.2
-  allowed_solution_types: [NARROW_INT]
+  # relaxed (default practical): noisy short-baseline dual-antenna heading accepted as
+  # rough initial yaw for NDT refinement, with larger covariance and warnings.
+  mode: relaxed
+  max_std_deg: 30.0
+  min_baseline_m: 0.05
+  allowed_solution_types: [NARROW_INT, NARROW_FLOAT]
+  # strict old gates (available via mode: strict)
+  strict_max_std_deg: 5.0
+  strict_min_baseline_m: 0.2
+  strict_allowed_solution_types: [NARROW_INT]
+  smooth_samples: 5
 
 initializer:
   required_consecutive_fixes: 3
   max_fix_age_s: 5.0
   max_heading_age_s: 5.0
   level_uncertainty_deg: 5.0
+  allow_assumed_extrinsics: true
+  fallback_map_yaw_deg: null
+  fallback_yaw_uncertainty_deg: 45.0
   production_topic: /initialpose
   simulation_test_topic: /rtk_stage1_test/initialpose
 

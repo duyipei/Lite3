@@ -51,7 +51,7 @@ def parse_origin(text):
 
 def build_from_session(session_dir, recorder_dir=None, extrinsics_path=None, pcd_path=None,
                        out_dir=None, map_id=None, map_version=None, origin_geodetic=None,
-                       metadata_override=None, write_outputs=True):
+                       metadata_override=None, write_outputs=True, allow_assumed_extrinsics=True):
     session = Path(session_dir)
     rec = Path(recorder_dir) if recorder_dir else session / 'recorded'
     out = Path(out_dir) if out_dir else session
@@ -100,7 +100,8 @@ def build_from_session(session_dir, recorder_dir=None, extrinsics_path=None, pcd
         gnss_samples=gnss_samples, data_source=data_source,
         mapping_session=mapping_session, outdoor_session=outdoor_session,
         extrinsics_doc=extr_doc, extrinsics_meta=extr_meta,
-        registration_config=reg_cfg, time_config=time_cfg, require_pcd_sha=True)
+        registration_config=reg_cfg, time_config=time_cfg, require_pcd_sha=True,
+        allow_assumed_extrinsics=allow_assumed_extrinsics)
     doc['notes'].append('origin_source: %s' % origin_info.get('origin_source'))
     if not write_outputs:
         return doc, dict(reg_cfg=reg_cfg, time_cfg=time_cfg, lio=lio_samples,
@@ -174,6 +175,8 @@ def main(argv=None):
     ap.add_argument('--data-source', default='', help='override metadata data_source')
     ap.add_argument('--outdoor', action='store_true', help='mark session as outdoor (required for real mapping)')
     ap.add_argument('--mapping-session', default='')
+    ap.add_argument('--strict-extrinsics', action='store_true',
+                    help='Refuse UNCONFIRMED extrinsics instead of assumed-zero mode')
     args = ap.parse_args(argv)
     override = {}
     if args.data_source:
@@ -188,7 +191,8 @@ def main(argv=None):
         extrinsics_path=args.extrinsics or None, pcd_path=args.pcd or None,
         out_dir=args.out_dir or None, map_id=args.map_id or None,
         map_version=args.map_version or None, origin_geodetic=origin,
-        metadata_override=override or None)
+        metadata_override=override or None,
+        allow_assumed_extrinsics=not args.strict_extrinsics)
     summary = dict(status=doc['status'], valid=doc.get('valid'),
                    valid_for_simulation_test=doc.get('valid_for_simulation_test'),
                    rejection_reasons=doc.get('rejection_reasons', []),

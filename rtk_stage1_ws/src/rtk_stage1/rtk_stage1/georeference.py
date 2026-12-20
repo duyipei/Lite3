@@ -80,6 +80,8 @@ def _base_doc(map_id, map_version, pcd_path, map_frame, origin, data_source,
         'valid': False,
         'valid_for_simulation_test': False,
         'rejection_reasons': [],
+        'assumptions': [],
+        'warnings': [],
         'notes': [],
     }
 
@@ -99,7 +101,7 @@ def build_georeference(map_id, map_version, pcd_path, map_frame,
                        data_source, mapping_session=None, outdoor_session=False,
                        extrinsics_doc=None, extrinsics_meta=None,
                        registration_config=None, time_config=None,
-                       require_pcd_sha=False):
+                       require_pcd_sha=False, allow_assumed_extrinsics=True):
     """Run qualification, matching, SE(3) registration and build georef document."""
     origin = [float(v) for v in origin_geodetic]
     doc = _base_doc(map_id, map_version, pcd_path, map_frame, origin,
@@ -125,12 +127,15 @@ def build_georeference(map_id, map_version, pcd_path, map_frame,
     if data_source == DATA_SOURCE_SIMULATION:
         doc['georeference_eligible'] = False
         doc['notes'].append('SIMULATION_ONLY synthetic data; never valid for production navigation.')
-    # --- extrinsics gate ---
+    # --- extrinsics gate (assumed-zero policy allowed by default for constrained hardware) ---
     allow_sim = (data_source == DATA_SOURCE_SIMULATION)
-    if extrinsics_doc is None:
+    if extrinsics_doc is None and not allow_assumed_extrinsics:
         return _finish(doc, 'EXTRINSICS_UNCONFIRMED', ['extrinsics_missing'])
+    extr_used = extrinsics_doc if isinstance(extrinsics_doc, dict) else {}
     try:
-        transforms = ext_mod.get_transforms(extrinsics_doc, allow_simulation=allow_sim)
+        transforms = ext_mod.get_transforms(
+            extr_used, allow_simulation=allow_sim,
+            allow_assumed=(allow_assumed_extrinsics and data_source == DATA_SOURCE_MAPPING))
     except ext_mod.ExtrinsicsError as exc:
         return _finish(doc, 'EXTRINSICS_UNCONFIRMED', ['extrinsics_unconfirmed'],
                        message=str(exc))
@@ -138,12 +143,29 @@ def build_georeference(map_id, map_version, pcd_path, map_frame,
     doc['extrinsics'].update({
         'status': transforms['status'],
         'simulation_only': transforms['simulation_only'],
+        'assumed_zero': bool(transforms.get('assumed_zero', False)),
+        'confirmed': bool(transforms['status'] == 'CONFIRMED' and not transforms['simulation_only']),
+        'assumptions': list(transforms.get('assumptions', [])),
+        'warnings': list(transforms.get('warnings', [])),
         'schema_version': EXTRINSICS_SCHEMA,
         'primary_antenna_offset_base_link_m': transforms['t_base_antenna'].tolist(),
         'lio_body_in_base_link': {'translation_m': transforms['t_base_body'].tolist(),
                                   'rotation_xyzw': transforms['q_base_body'].tolist()},
         'baseline_yaw_offset_deg': transforms['baseline_yaw_offset_deg'],
+        'antenna_uncertainty_m': (transforms['antenna_uncertainty_m'].tolist()
+                                  if transforms.get('antenna_uncertainty_m') is not None else None),
+        'sources': transforms.get('sources'),
     })
+    if transforms.get('assumed_zero'):
+        doc['assumptions'] = sorted(set(list(doc.get('assumptions') or []) +
+                                        list(transforms.get('assumptions', [])) +
+                                        ['extrinsics_confirmed_false']))
+        doc['warnings'] = sorted(set(list(doc.get('warnings') or []) +
+                                     ['extrinsics_unconfirmed_using_assumed_or_estimated_offsets']))
+        doc['notes'].append('Extrinsics UNCONFIRMED: using explicit zero/estimated offset assumptions; '
+                            'initial pose is for NDT assistance only and NDT must refine it.')
+    doc['strict_validation'] = not (
+        data_source == DATA_SOURCE_MAPPING and transforms.get('assumed_zero'))
     # --- prepare antenna-equivalent map samples ---
     lio_prepared = []
     for sample in lio_samples:
@@ -237,7 +259,8 @@ def load_georeference(path):
 
 
 def validate_georeference(doc, pcd_path=None, extrinsics_doc=None,
-                          require_real=True, allow_simulation_test=False):
+                          require_real=True, allow_simulation_test=False,
+                          allow_assumed_extrinsics=True):
     """Validate georeference for production or isolated simulation testing."""
     reasons = []
     if not isinstance(doc, dict):
@@ -262,7 +285,13 @@ def validate_georeference(doc, pcd_path=None, extrinsics_doc=None,
         if ts.get('valid') is not True:
             reasons.append('time_sync_invalid')
         ext = doc.get('extrinsics') or {}
-        if str(ext.get('status', '')).upper() != 'CONFIRMED' or ext.get('simulation_only') is True:
+        if ext.get('simulation_only') is True:
+            reasons.append('extrinsics_unconfirmed')
+        elif str(ext.get('status', '')).upper() == 'CONFIRMED' and ext.get('confirmed') is not False:
+            pass
+        elif allow_assumed_extrinsics and ext.get('assumed_zero') is True:
+            pass  # explicit recorded assumption; allowed in practical mode
+        else:
             reasons.append('extrinsics_unconfirmed')
     else:
         if not allow_simulation_test:
@@ -283,7 +312,7 @@ def validate_georeference(doc, pcd_path=None, extrinsics_doc=None,
     if extrinsics_doc is not None:
         ext_status = ext_mod.extrinsics_status(extrinsics_doc)
         if require_real:
-            if not ext_status['usable_for_real_mapping']:
+            if not ext_status['usable_for_real_mapping'] and not allow_assumed_extrinsics:
                 reasons.append('extrinsics_unconfirmed')
         else:
             if not ext_status['usable_for_simulation']:

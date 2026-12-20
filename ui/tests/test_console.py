@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 import zlib
 import numpy as np
 from ui.core import ConsoleSession,check_route
@@ -172,6 +173,64 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(w.video.clients,{})
         self.assertIsNone(w.video.ssh)
         w.timer.stop();w.close()
+    def test_navigation_status_distinguishes_ndt_loss_from_nav2_and_transport(self):
+        from ui.window import ConsoleWindow
+
+        window = ConsoleWindow(demo=True)
+        window.timer.stop()
+        window.demo = False
+        session = window.session
+        session.hello('fixture')
+        session.selected = ('room', local_map())
+        now = 100.0
+        session.clock = lambda: now
+        state = dict(type='state', epoch='fixture', selected_map='room',
+                     map_files_verified=True, map_matches=True, factory_runtime=True,
+                     navigation_runtime={'idle': False}, navigation_active=True, action_ready=True,
+                     initialpose_ready=True, time_synchronized=True, pose={'x': 1, 'y': 1, 'yaw': 0},
+                     localization={'ready': True, 'reason': '原厂 NDT 定位已确认'})
+        session.initial = state['pose']
+        session.initial_ready = True
+        window.operator.setChecked(True)
+
+        def update(**changes):
+            state.update(changes)
+            session.receive(dict(state))
+            window.refresh()
+
+        try:
+            with patch.object(window, 'log') as log:
+                update()
+                self.assertTrue(window.execute_button.isEnabled())
+                self.assertEqual(window.ndt_status.text(), 'NDT 定位已确认')
+
+                reason = '等待原厂 NDT 匹配状态'
+                update(localization={'ready': False, 'reason': reason})
+                self.assertEqual(window.nav_status.text(), '导航进程已加载')
+                self.assertEqual(window.ndt_status.text(), 'NDT 等待定位确认')
+                self.assertEqual(window.ndt_status.toolTip(), reason)
+                self.assertIn(reason, window.pose_state.text())
+                self.assertFalse(window.execute_button.isEnabled())
+                self.assertIn(reason, log.call_args.args[0])
+                log.reset_mock()
+                window.refresh()
+                log.assert_not_called()
+
+                update(localization={'ready': True}, action_ready=False)
+                self.assertEqual(window.nav_status.text(), '导航进程已加载')
+                self.assertEqual(window.ndt_status.text(), 'NDT 定位已确认')
+                self.assertIn('NavigateToPose 不可用', window.nav_status.toolTip())
+                self.assertFalse(window.execute_button.isEnabled())
+
+                now += 2.1
+                window.refresh()
+                self.assertIn('等待状态更新', window.nav_status.text())
+                self.assertIn('等待状态更新', window.ndt_status.text())
+                self.assertIn('等待实时定位状态', window.pose_state.text())
+                self.assertFalse(window.execute_button.isEnabled())
+        finally:
+            window.demo = True
+            window.close()
     def test_map_projection_inverse_and_selection(self):
         from ui.canvas import MapCanvas
         from PyQt5.QtCore import QPointF
